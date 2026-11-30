@@ -26,6 +26,8 @@ import reviewRoutes from './routes/reviewRoutes';
 import storeRoutes from './routes/storeRoutes';
 import bannerRoutes from './routes/bannerRoutes';
 import shippingRoutes from './routes/shippingRoutes';
+import adminRoutes from './routes/adminRoutes';
+import mpRoutes from './routes/mpRoutes';
 
 dotenv.config();
 const app: Express = express();
@@ -45,8 +47,9 @@ app.use(cors({
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
-// Webhook crudo para HMAC MP
+// Webhooks crudos para validación criptográfica HMAC
 app.use('/api/transactions/webhook', express.raw({ type: 'application/json' }));
+app.use('/api/webhooks/mercadopago', express.raw({ type: 'application/json' }));
 app.use(express.json());
 
 // --- TELEMETRÍA DE ENTORNO Y HARDWARE (NON-BLOCKING - BRIEF #056) ---
@@ -64,6 +67,8 @@ app.use('/api/reviews', reviewRoutes);
 app.use('/api', storeRoutes);
 app.use('/api/banners', bannerRoutes);
 app.use('/api/shipping', shippingRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api', mpRoutes);
 
 app.get('/', (req: Request, res: Response) => {
   res.send('✅ Servidor Mission Vende funcionando.');

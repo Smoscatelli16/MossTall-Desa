@@ -7,7 +7,10 @@ import {
     getPublicProfile,
     getBankingDetails,
     updateBankingDetails,
-    getMyNeeds // <-- NUEVA FUNCIÓN IMPORTADA
+    getMyNeeds,
+    getMyAddresses,
+    createMyAddress,
+    deleteMyAddress
 } from '../controllers/userController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
@@ -27,7 +30,12 @@ router.get('/user/:userId/public-profile', getPublicProfile);
 router.get('/user/banking', authMiddleware, getBankingDetails);
 router.patch('/user/banking', authMiddleware, updateBankingDetails);
 
-// 5. NUEVA RUTA: MIS PEDIDOS (MERCADO INVERSO)
+// 5. MIS PEDIDOS (MERCADO INVERSO)
 router.get('/user/needs', authMiddleware, getMyNeeds);
+
+// 6. DOMICILIOS GUARDADOS DEL COMPRADOR (CHECKOUT ESTILO MERCADO LIBRE)
+router.get('/user/addresses', authMiddleware, getMyAddresses);
+router.post('/user/addresses', authMiddleware, createMyAddress);
+router.delete('/user/addresses/:id', authMiddleware, deleteMyAddress);
 
 export default router;

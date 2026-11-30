@@ -202,7 +202,7 @@ model User {
   @@index([email])
 }
 
-// 2.1 NUEVO: Modelo de TIENDA / PERFIL (BRIEF #040)
+// 2.1 NUEVO: Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT BRIEF #060)
 model Store {
   id                  String      @id @default(uuid())
 
@@ -222,6 +222,13 @@ model Store {
   cbu                 String?
   cvu                 String?
   alias               String?
+
+  // -- BRIEF #060 (TASK 60.1): MERCADO PAGO MARKETPLACE SPLIT (TOKENS CIFRADOS AES-256) --
+  mpCollectorId       String?
+  mpAccessToken       String?     @db.Text
+  mpRefreshToken      String?     @db.Text
+  mpTokenExpiresAt    DateTime?
+  mpConnectedAt       DateTime?
 
   // -- MÉTRICAS INDEPENDIENTES DE LA TIENDA --
   ratingAverage       Float       @default(0.0)

@@ -3,6 +3,14 @@ import { Request, Response } from 'express';
 import prisma from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 
+const sanitizeStorePublic = <T extends Record<string, any>>(store: T) => {
+    const { mpAccessToken, mpRefreshToken, ...safeStore } = store;
+    return {
+        ...safeStore,
+        isMpConnected: Boolean(store.mpCollectorId && mpAccessToken),
+    };
+};
+
 // 1. OBTENER TIENDAS PÚBLICAS
 export const getStores = async (req: Request, res: Response) => {
     try {
@@ -10,7 +18,7 @@ export const getStores = async (req: Request, res: Response) => {
             include: { owner: { select: { name: true } } },
             orderBy: { createdAt: 'desc' }
         });
-        res.json(stores);
+        res.json(stores.map(sanitizeStorePublic));
     } catch (error) {
         console.error('Error al obtener tiendas:', error);
         res.status(500).json({ error: 'Error interno al cargar tiendas.' });
@@ -25,7 +33,7 @@ export const getMyStores = async (req: AuthRequest, res: Response) => {
             where: { ownerId: userId },
             orderBy: { createdAt: 'desc' }
         });
-        res.json(stores);
+        res.json(stores.map(sanitizeStorePublic));
     } catch (error) {
         console.error('Error al obtener mis tiendas:', error);
         res.status(500).json({ error: 'Error interno al cargar tus tiendas.' });
@@ -59,7 +67,7 @@ export const getStoreById = async (req: Request, res: Response) => {
 
         if (!store) return res.status(404).json({ error: 'Tienda o perfil no encontrado.' });
 
-        res.json(store);
+        res.json(sanitizeStorePublic(store));
     } catch (error) {
         console.error('Error al obtener la tienda:', error);
         res.status(500).json({ error: 'Error interno al cargar la tienda.' });
@@ -136,7 +144,7 @@ export const createStore = async (req: AuthRequest, res: Response) => {
             return newStore;
         });
 
-        res.status(201).json(result);
+        res.status(201).json(sanitizeStorePublic(result));
     } catch (error: any) {
         // Manejo de error si otro usuario ya registró el mismo DNI
         if (error.code === 'P2002' && error.meta?.target?.includes('dni')) {
@@ -178,7 +186,7 @@ export const updateStore = async (req: AuthRequest, res: Response) => {
             }
         });
 
-        res.json(updatedStore);
+        res.json(sanitizeStorePublic(updatedStore));
     } catch (error) {
         console.error('Error al actualizar tienda:', error);
         res.status(500).json({ error: 'Error interno al actualizar la tienda.' });
