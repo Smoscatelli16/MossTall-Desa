@@ -198,8 +198,28 @@ model User {
   socialEdgesFrom     SocialEdge[]  @relation("SocialEdgesFrom")
   socialEdgesTo       SocialEdge[]  @relation("SocialEdgesTo")
 
+  // BRIEF #061A (Task 61A.2): Refresh Tokens para sesión persistente
+  refreshTokens       RefreshToken[]
+
   // BRIEF #039: Índices para búsquedas rápidas por email
   @@index([email])
+}
+
+// 2.0 NUEVO: Modelo de REFRESH TOKENS PERSISTENTES (BRIEF #061A - Task 61A.2)
+model RefreshToken {
+  id                  String    @id @default(uuid())
+  tokenHash           String    @unique
+  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId              String
+  expiresAt           DateTime
+  revokedAt           DateTime?
+  replacedByTokenHash String?
+  ipAddress           String?
+  userAgent           String?
+  createdAt           DateTime  @default(now())
+
+  @@index([userId])
+  @@index([expiresAt])
 }
 
 // 2.1 NUEVO: Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT BRIEF #060)
