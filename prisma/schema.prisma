@@ -28,9 +28,9 @@ enum TransactionState {
 }
 
 enum ListingType {
-  PRODUCTO      
-  SERVICIO      
-  INFOPRODUCTO  
+  PRODUCTO
+  SERVICIO
+  INFOPRODUCTO
 }
 
 // Estado del ítem
@@ -79,18 +79,25 @@ enum ShipmentQueueStatus {
   MANUAL_OVERRIDE   // Agotados los 5 intentos: requiere intervención del operador
 }
 
+// BRIEF #057 (Task 57.2): Tipología Espacial Inferida de Domicilios (Uso Interno)
+enum AddressInferredType {
+  HOME_ADDRESS
+  WORK_ADDRESS
+  OTHER
+}
+
 // --- MODELOS DE DATOS ---
 
 // 1. Modelo de CATEGORÍAS
 model Category {
   id        String     @id @default(uuid())
   name      String
-  slug      String     @unique 
-  parentId  String?    
+  slug      String     @unique
+  parentId  String?
   parent    Category?  @relation("SubCategories", fields: [parentId], references: [id])
   children  Category[] @relation("SubCategories")
   products  Product[]
-  
+
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
 }
@@ -102,15 +109,15 @@ model User {
   password            String?   // Opcional para soportar Google OAuth
   name                String?
   role                Role      @default(USER)
-  
+
   // -- EMPALME KYC Y BLINDAJE LEGAL --
   dni                 String?   @unique // KYC Progresivo: Se llena más adelante al crear Tienda
   phone               String?   @unique // TASK 49.2: Unicidad validada
   birthDate           DateTime? // TASK 52.3: Validación de mayoría de edad (+18)
-  
+
   // TASK 53.2: Registro de Auditoría de Aceptación Legal
   termsAccepted       Boolean   @default(false)
-  termsAcceptedAt     DateTime? 
+  termsAcceptedAt     DateTime?
   acceptedTermsAt     DateTime  @default(now()) // Timestamp inmutable de aceptación inicial
   termsVersion        String    @default("1.0") // Control de versionado contractual
 
@@ -118,7 +125,7 @@ model User {
   isEmailVerified     Boolean   @default(false)
   activationToken     String?   @unique
   registrationIp      String?
-  
+
   // -- SISTEMA DE REPUTACIÓN GLOBAL COMO COMPRADOR / USUARIO --
   ratingAverage       Float     @default(0.0)
   totalReviews        Int       @default(0)
@@ -130,17 +137,17 @@ model User {
   stores              Store[]   @relation("UserStores")
 
   services            Service[] // (Legacy)
-  
+
   // Relación Mercado Inverso (Brief #038)
   needs               NeedListing[] @relation("UserNeeds")
 
   transactionsAsBuyer Transaction[] @relation("BuyerTransactions")
   transactionsAsSeller Transaction[] @relation("SellerTransactions")
-  
+
   // -- SISTEMA DE CALIFICACIONES LEGACY (Rating) --
   ratingsGiven        Rating[]      @relation("RaterRatings")
   ratingsReceived     Rating[]      @relation("RatedRatings")
-  
+
   // -- SISTEMA DE REPUTACIÓN V2 (Review & Reports) --
   reviewsWritten      Review[]      @relation("WrittenReviews")
   reviewsReceived     Review[]      @relation("ReceivedReviews")
@@ -158,6 +165,10 @@ model User {
   // TASK 54.1: Direcciones guardadas del usuario para checkout
   addresses           Address[]     @relation("UserAddresses")
 
+  // BRIEF #057 (Task 57.3): Aristas del Grafo Social Latente (Uso Interno)
+  socialEdgesFrom     SocialEdge[]  @relation("SocialEdgesFrom")
+  socialEdgesTo       SocialEdge[]  @relation("SocialEdgesTo")
+
   // BRIEF #039: Índices para búsquedas rápidas por email
   @@index([email])
 }
@@ -165,7 +176,7 @@ model User {
 // 2.1 NUEVO: Modelo de TIENDA / PERFIL (BRIEF #040)
 model Store {
   id                  String      @id @default(uuid())
-  
+
   owner               User        @relation("UserStores", fields: [ownerId], references: [id])
   ownerId             String
 
@@ -179,8 +190,8 @@ model Store {
   isMerchantVerified  Boolean     @default(false)
 
   // -- DATOS BANCARIOS DESACOPLADOS DEL USUARIO --
-  cbu                 String?     
-  cvu                 String?     
+  cbu                 String?
+  cvu                 String?
   alias               String?
 
   // -- MÉTRICAS INDEPENDIENTES DE LA TIENDA --
@@ -208,13 +219,13 @@ model ProfessionalProfile {
 
   profession      String?   // Ej: "Electricista Matriculado" (Antes 'title')
   biography       String?   @db.Text // "Sobre mí / Experiencia" (Antes 'summary')
-  
+
   portfolioImages String[]  // Array de URLs de fotos de trabajos
   certifications  String[]  // Lista de títulos o cursos realizados
 
   experienceYears Int?
   education       String?
-  
+
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
 }
@@ -222,14 +233,14 @@ model ProfessionalProfile {
 // 4. Modelo de PRODUCTO (Publicación ligada a la Tienda)
 model Product {
   id              String      @id @default(uuid())
-  
+
   // -- NUEVA RELACIÓN (BRIEF #040) --
   store           Store       @relation("StoreProducts", fields: [storeId], references: [id])
   storeId         String
-  
+
   category        Category?   @relation(fields: [categoryId], references: [id])
-  categoryId      String?     
-  
+  categoryId      String?
+
   suggestedCategory String?
 
   type            ListingType @default(PRODUCTO)
@@ -241,22 +252,22 @@ model Product {
   status          String      @default("DISPONIBLE") // DISPONIBLE, PAUSADO, SIN_STOCK
 
   // --- CONTROL DE STOCK ---
-  stock           Int         @default(1) 
+  stock           Int         @default(1)
 
   // Detalles opcionales
-  condition       ProductCondition? 
-  brand           String?           
-  model           String?           
-  year            Int?                
-  mileage         Int?                
+  condition       ProductCondition?
+  brand           String?
+  model           String?
+  year            Int?
+  mileage         Int?
 
   createdAt       DateTime    @default(now())
   updatedAt       DateTime    @updatedAt
 
   transactions    Transaction[]
-  
+
   // RELACIONES DE PREGUNTAS
-  questions       Question[] 
+  questions       Question[]
 
   @@index([storeId])
   @@index([status])
@@ -307,7 +318,7 @@ model Transaction {
   buyerId            String
   seller             User              @relation("SellerTransactions", fields: [sellerId], references: [id])
   sellerId           String
-  
+
   product            Product?          @relation(fields: [productId], references: [id])
   productId          String?
   service            Service?          @relation(fields: [serviceId], references: [id])
@@ -315,14 +326,14 @@ model Transaction {
 
   // ESTADO Y FINANZAS
   state              TransactionState  @default(PENDING)
-  
+
   // BRIEF #030: Memoria Transaccional
   paymentGateway       PaymentGateway    @default(MERCADO_PAGO)
-  
+
   amount               Decimal
   platformFee          Decimal
   sellerPayout         Decimal
-  
+
   // Trazabilidad Contable (Calculadora Inversa BIND)
   targetNetAmount      Decimal @default(0)
   grossAmount          Decimal @default(0)
@@ -332,20 +343,20 @@ model Transaction {
   sellerFinalAmount    Decimal @default(0)
 
   mercadoPagoId   String?           @unique
-  
+
   // BRIEF #041: Identificador de Mercado Inverso
   isReverseMarket Boolean @default(false)
-  
+
   // CAMPOS DE BORRADO LÓGICO
   deletedByBuyer  Boolean @default(false)
   deletedBySeller Boolean @default(false)
-  
+
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
   rating          Rating? // (Legacy)
   review          Review? // (Sistema V2)
-  
+
   // CHAT ASOCIADO (SPEC #009)
   chatRoom        ChatRoom?
 
@@ -367,13 +378,13 @@ model Transaction {
 // 6.1 Modelo de HISTORIAL DE TRANSACCIONES (Audit Trail)
 model TransactionHistory {
   id              String            @id @default(uuid())
-  
+
   transaction     Transaction       @relation(fields: [transactionId], references: [id])
   transactionId   String
-  
+
   oldState        TransactionState? // Nullable porque el primer evento no tiene estado previo
   newState        TransactionState
-  
+
   actorId         String?           // Quien detonó el cambio (ID usuario, "WEBHOOK_MP", "SYSTEM_CRON")
   ipAddress       String?           // Registro de IP si aplica
 
@@ -385,19 +396,19 @@ model Rating {
   id              String      @id @default(uuid())
   transaction     Transaction @relation(fields: [transactionId], references: [id])
   transactionId   String      @unique
-  
+
   rater           User        @relation("RaterRatings", fields: [raterId], references: [id])
   raterId         String
   rated           User        @relation("RatedRatings", fields: [ratedId], references: [id])
   ratedId         String
-  
+
   rating          Int
   comment         String?     @db.Text
-  
+
   quality         Int?
   professionalism Int?
   communication   Int?
-  
+
   createdAt       DateTime    @default(now())
   updatedAt       DateTime    @updatedAt
 }
@@ -405,19 +416,19 @@ model Rating {
 // 8. Modelo de PREGUNTAS (Q&A)
 model Question {
   id           String    @id @default(uuid())
-  content      String    @db.Text 
-  
-  answer       String?   @db.Text 
-  answeredAt   DateTime?         
-  
-  isReadByAsker Boolean @default(false) 
+  content      String    @db.Text
+
+  answer       String?   @db.Text
+  answeredAt   DateTime?
+
+  isReadByAsker Boolean @default(false)
 
   createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt 
+  updatedAt    DateTime @updatedAt
 
   product      Product  @relation(fields: [productId], references: [id])
   productId    String
-  
+
   asker        User     @relation("AskerQuestions", fields: [askerId], references: [id])
   askerId      String
 }
@@ -425,16 +436,16 @@ model Question {
 // 9. Modelo de RESEÑAS (Review V2)
 model Review {
   id              String      @id @default(uuid())
-  
+
   transaction     Transaction @relation(fields: [transactionId], references: [id])
-  transactionId   String      @unique 
+  transactionId   String      @unique
 
   reviewer        User        @relation("WrittenReviews", fields: [reviewerId], references: [id])
   reviewerId      String
   reviewed        User        @relation("ReceivedReviews", fields: [reviewedId], references: [id])
   reviewedId      String
 
-  rating          Int         
+  rating          Int
   comment         String?     @db.Text
   createdAt       DateTime    @default(now())
 }
@@ -442,24 +453,24 @@ model Review {
 // 10. Modelo de REPORTES (Seguridad V2)
 model UserReport {
   id           String    @id @default(uuid())
-  
+
   reporter     User      @relation("ReporterReports", fields: [reporterId], references: [id])
   reporterId   String
-  
+
   reported     User      @relation("ReportedReports", fields: [reportedId], references: [id])
   reportedId   String
 
-  reason       String    
-  details       String?   @db.Text
-  status       String    @default("PENDIENTE") 
-  
-  createdAt    DateTime @default(now())
+  reason       String
+  details      String?   @db.Text
+  status       String    @default("PENDIENTE")
+
+  createdAt    DateTime  @default(now())
 }
 
 // 11. SISTEMA DE CHAT (SPEC #009)
 model ChatRoom {
   id              String      @id @default(uuid())
-  
+
   // Relación opcional con Transacción (Un chat por compra directa)
   transaction     Transaction? @relation(fields: [transactionId], references: [id])
   transactionId   String?      @unique
@@ -469,14 +480,14 @@ model ChatRoom {
   needListingId   String?
 
   messages        Message[]
-  
+
   createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt 
+  updatedAt       DateTime    @updatedAt
 }
 
 model Message {
   id            String    @id @default(uuid())
-  
+
   chatRoom      ChatRoom  @relation(fields: [chatRoomId], references: [id])
   chatRoomId    String
 
@@ -484,16 +495,16 @@ model Message {
   senderId      String
 
   content       String    @db.Text
-  isRead        Boolean   @default(false) 
-  
+  isRead        Boolean   @default(false)
+
   createdAt     DateTime  @default(now())
 }
 
 // 12. SISTEMA DE AUTENTICACIÓN OTP (BRIEF #050)
 model OtpVerification {
   id        String   @id @default(uuid())
-  phone     String   
-  code      String   
+  phone     String
+  code      String
   expiresAt DateTime
   verified  Boolean  @default(false)
   attempts  Int      @default(0) // Control de fuerza bruta
@@ -515,41 +526,43 @@ model Banner {
   updatedAt       DateTime @updatedAt
 }
 
-
 // --- TASK 54.1: MODELOS LOGÍSTICOS Y GEOGRÁFICOS ---
 
 // 14. Modelo de DIRECCIONES GEOLOCALIZADAS
 model Address {
-  id             String    @id @default(uuid())
+  id             String               @id @default(uuid())
   street         String
-  number         String?   // Formato alfanumérico por casos "S/N"
+  number         String?              // Formato alfanumérico por casos "S/N"
   zipCode        String?
-  city           String    @default("Posadas")
-  province       String    @default("Misiones")
-  reference      String?   @db.Text
-  
-  latitude       Float?    
-  longitude      Float?    
+  city           String               @default("Posadas")
+  province       String               @default("Misiones")
+  reference      String?              @db.Text
+
+  latitude       Float?
+  longitude      Float?
+
+  // BRIEF #057 (Task 57.2): Clasificación espacial inferida (solo analítica interna)
+  inferredType   AddressInferredType?
 
   // Relaciones
-  user           User?     @relation("UserAddresses", fields: [userId], references: [id])
+  user           User?                @relation("UserAddresses", fields: [userId], references: [id])
   userId         String?
 
-  store          Store?    @relation("StoreAddress", fields: [storeId], references: [id])
-  storeId        String?   @unique
+  store          Store?               @relation("StoreAddress", fields: [storeId], references: [id])
+  storeId        String?              @unique
 
   // Historial Logístico (Checkout)
-  shipmentsOriginated  Shipment[] @relation("OriginAddress")
-  shipmentsDestined    Shipment[] @relation("DestinationAddress")
+  shipmentsOriginated  Shipment[]     @relation("OriginAddress")
+  shipmentsDestined    Shipment[]     @relation("DestinationAddress")
 
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
 }
 
 // 15. Modelo de ENVÍOS / TRACKING (Neo Mandados Integration)
 model Shipment {
   id                   String         @id @default(uuid())
-  
+
   transaction          Transaction    @relation(fields: [transactionId], references: [id])
   transactionId        String         @unique
 
@@ -567,7 +580,7 @@ model Shipment {
   distanceKm           Float?
   shippingCost         Decimal        @default(0)
   estimatedDelivery    DateTime?
-  
+
   createdAt            DateTime       @default(now())
   updatedAt            DateTime       @updatedAt
 
@@ -578,13 +591,6 @@ model Shipment {
 // --- BRIEF #056 (TASK 56.2): RESILIENCIA LOGÍSTICA NEO MANDADOS ---
 
 // 16. Modelo de COLA DE REINTENTOS DE SHIPMENTS
-// Captura las órdenes de envío cuando el Circuit Breaker está OPEN.
-// El cron logisticsRetryJob procesa esta cola con backoff exponencial.
-// DISEÑO 1:N con Transaction (decisión de arquitectura #056): permite reintentos
-// manuales sin perder evidencia forense; la idempotencia se garantiza en la capa
-// de servicio (el cron chequea que no exista Shipment activo antes de re-intentar).
-// ATENCIÓN PII: El campo payload NUNCA almacena nombres, direcciones ni teléfonos
-// en texto plano. Solo IDs internos y coordenadas ofuscadas (redondeadas a 3 decimales).
 model ShipmentQueue {
   id              String              @id @default(uuid())
 
@@ -602,8 +608,29 @@ model ShipmentQueue {
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 
-  // Índice compuesto CRÍTICO: evita saturación de la DB en el escaneo del cron
-  // (mitigación del riesgo principal del Brief #056: miles de pedidos en cola)
   @@index([status, nextRetryAt])
   @@index([transactionId])
+}
+
+// --- BRIEF #057 (TASK 57.3): GRAFO SOCIAL LATENTE (USO INTERNO / ANALÍTICA) ---
+
+// 17. Modelo de ARISTAS SOCIALES INFERIDAS
+model SocialEdge {
+  id                String   @id @default(uuid())
+
+  sourceUser        User     @relation("SocialEdgesFrom", fields: [sourceUserId], references: [id])
+  sourceUserId      String
+
+  targetUser        User     @relation("SocialEdgesTo", fields: [targetUserId], references: [id])
+  targetUserId      String
+
+  weight            Int      @default(1)
+  lastInteractionAt DateTime @default(now())
+
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@unique([sourceUserId, targetUserId])
+  @@index([sourceUserId])
+  @@index([targetUserId])
 }

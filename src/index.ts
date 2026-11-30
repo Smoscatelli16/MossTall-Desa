@@ -2,10 +2,12 @@
 import express, { Express, Request, Response } from 'express';
 import dotenv from 'dotenv';
 import cors from 'cors';
-import prisma from './lib/prisma'; 
+import prisma from './lib/prisma';
 
-// --- IMPORTAMOS EL NUEVO DAEMON (BRIEF #047) ---
+// --- IMPORTAMOS LOS DAEMONS (BRIEFS #047 y #057) ---
 import { startEscrowDaemon } from './services/escrowDaemon';
+import { startSpatialInferenceDaemon } from './services/spatialInferenceDaemon';
+import { startSocialGraphDaemon } from './services/socialGraphDaemon';
 
 // --- IMPORTAMOS MIDDLEWARE DE TELEMETRÍA (BRIEF #056) ---
 import { telemetryMiddleware } from './middlewares/telemetryMiddleware';
@@ -19,7 +21,7 @@ import chatRoutes from './routes/chatRoutes';
 import userRoutes from './routes/userRoutes';
 import needRoutes from './routes/needRoutes';
 import reviewRoutes from './routes/reviewRoutes';
-import storeRoutes from './routes/storeRoutes'; 
+import storeRoutes from './routes/storeRoutes';
 import bannerRoutes from './routes/bannerRoutes';
 import shippingRoutes from './routes/shippingRoutes';
 
@@ -53,11 +55,11 @@ app.use('/api/auth', authRoutes);
 app.use('/api/transactions', transactionRoutes);
 app.use('/api/questions', questionRoutes);
 app.use('/api', productRoutes);
-app.use('/api/chat', chatRoutes); 
+app.use('/api/chat', chatRoutes);
 app.use('/api', userRoutes);
 app.use('/api/needs', needRoutes);
 app.use('/api/reviews', reviewRoutes);
-app.use('/api', storeRoutes); 
+app.use('/api', storeRoutes);
 app.use('/api/banners', bannerRoutes);
 app.use('/api/shipping', shippingRoutes);
 
@@ -70,10 +72,12 @@ const startServer = async () => {
   try {
     await prisma.$connect();
     console.log('🗄️  [Prisma]: Conectado a PostgreSQL.');
-    
-    // INICIAMOS EL NUEVO ESCROW DAEMON ROBUSTO
+
+    // INICIAMOS LOS DAEMONS EN SEGUNDO PLANO
     startEscrowDaemon();
-    
+    startSpatialInferenceDaemon();
+    startSocialGraphDaemon();
+
     app.listen(PORT, () => {
       console.log(`🚀 [Servidor]: Corriendo en http://localhost:${PORT}`);
     });
