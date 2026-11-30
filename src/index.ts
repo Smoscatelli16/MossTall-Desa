@@ -4,10 +4,12 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 import prisma from './lib/prisma';
 
-// --- IMPORTAMOS LOS DAEMONS (BRIEFS #047 y #057) ---
+// --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057 y #058) ---
 import { startEscrowDaemon } from './services/escrowDaemon';
 import { startSpatialInferenceDaemon } from './services/spatialInferenceDaemon';
 import { startSocialGraphDaemon } from './services/socialGraphDaemon';
+import { startIvitAnalyticsDaemon } from './services/ivitAnalyticsService';
+import { startStateLiquidityDaemon } from './services/stateLiquidityService';
 
 // --- IMPORTAMOS MIDDLEWARE DE TELEMETRÍA (BRIEF #056) ---
 import { telemetryMiddleware } from './middlewares/telemetryMiddleware';
@@ -73,10 +75,12 @@ const startServer = async () => {
     await prisma.$connect();
     console.log('🗄️  [Prisma]: Conectado a PostgreSQL.');
 
-    // INICIAMOS LOS DAEMONS EN SEGUNDO PLANO
+    // INICIAMOS LOS DAEMONS EN SEGUNDO PLANO (VENTANA NOCTURNA AISLADA)
     startEscrowDaemon();
     startSpatialInferenceDaemon();
     startSocialGraphDaemon();
+    startIvitAnalyticsDaemon();
+    startStateLiquidityDaemon();
 
     app.listen(PORT, () => {
       console.log(`🚀 [Servidor]: Corriendo en http://localhost:${PORT}`);

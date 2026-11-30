@@ -86,6 +86,35 @@ enum AddressInferredType {
   OTHER
 }
 
+// BRIEF #058 (Task 58.1): Categorías Críticas de Infraestructura (IVIT)
+enum IvitCategory {
+  ENERGIA
+  AGUA
+  PLAGAS
+  SEGURIDAD
+  MOVILIDAD
+}
+
+enum IvitLevel {
+  NORMAL
+  ELEVATED
+  ALERT
+  CRITICAL
+}
+
+enum AnalyticsWindow {
+  DAILY
+  WEEKLY
+}
+
+// BRIEF #058 (Task 58.2): Etiquetas NLP de Mercado Inverso (Uso Interno)
+enum NeedSentimentLabel {
+  URGENT
+  FRUSTRATED
+  NEUTRAL
+  OPPORTUNITY
+}
+
 // --- MODELOS DE DATOS ---
 
 // 1. Modelo de CATEGORÍAS
@@ -211,17 +240,17 @@ model Store {
   @@index([ownerId])
 }
 
-// 3. Modelo de PERFIL PROFESIONAL (SPEC #010) - (Candidato a deprecarse o unirse a Store)
+// 3. Modelo de PERFIL PROFESIONAL (SPEC #010)
 model ProfessionalProfile {
   id              String    @id @default(uuid())
   user            User      @relation(fields: [userId], references: [id])
   userId          String    @unique
 
-  profession      String?   // Ej: "Electricista Matriculado" (Antes 'title')
-  biography       String?   @db.Text // "Sobre mí / Experiencia" (Antes 'summary')
+  profession      String?
+  biography       String?   @db.Text
 
-  portfolioImages String[]  // Array de URLs de fotos de trabajos
-  certifications  String[]  // Lista de títulos o cursos realizados
+  portfolioImages String[]
+  certifications  String[]
 
   experienceYears Int?
   education       String?
@@ -234,7 +263,6 @@ model ProfessionalProfile {
 model Product {
   id              String      @id @default(uuid())
 
-  // -- NUEVA RELACIÓN (BRIEF #040) --
   store           Store       @relation("StoreProducts", fields: [storeId], references: [id])
   storeId         String
 
@@ -249,12 +277,10 @@ model Product {
   description     String      @db.Text
   price           Float
   images          String[]
-  status          String      @default("DISPONIBLE") // DISPONIBLE, PAUSADO, SIN_STOCK
+  status          String      @default("DISPONIBLE")
 
-  // --- CONTROL DE STOCK ---
   stock           Int         @default(1)
 
-  // Detalles opcionales
   condition       ProductCondition?
   brand           String?
   model           String?
@@ -265,8 +291,6 @@ model Product {
   updatedAt       DateTime    @updatedAt
 
   transactions    Transaction[]
-
-  // RELACIONES DE PREGUNTAS
   questions       Question[]
 
   @@index([storeId])
@@ -289,26 +313,31 @@ model Service {
   transactions    Transaction[]
 }
 
-// -- NUEVO: Modelo de MERCADO INVERSO (Tablón de Necesidades - Brief #038) --
+// -- Modelo de MERCADO INVERSO (Tablón de Necesidades - Brief #038 + NLP Brief #058) --
 model NeedListing {
-  id              String            @id @default(uuid())
-  user            User              @relation("UserNeeds", fields: [userId], references: [id])
+  id              String              @id @default(uuid())
+  user            User                @relation("UserNeeds", fields: [userId], references: [id])
   userId          String
 
   title           String
-  description     String            @db.Text
+  description     String              @db.Text
   estimatedBudget Float?
-  status          NeedListingStatus @default(OPEN)
+  status          NeedListingStatus   @default(OPEN)
 
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
+  // BRIEF #058 (Task 58.2): Etiquetado semántico interno (Zero-PII / Nunca exponer en JSON público)
+  sentimentLabel  NeedSentimentLabel?
+  urgencyScore    Int?
+  detectedTopics  String[]            @default([])
+  nlpAnalyzedAt   DateTime?
 
-  // Múltiples oferentes pueden abrir un chat para una sola necesidad
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
   chatRooms       ChatRoom[]
 
-  // BRIEF #039: Índices para evitar escaneos completos
   @@index([userId])
   @@index([status])
+  @@index([sentimentLabel])
 }
 
 // 6. Modelo de TRANSACCIÓN
@@ -324,17 +353,13 @@ model Transaction {
   service            Service?          @relation(fields: [serviceId], references: [id])
   serviceId          String?
 
-  // ESTADO Y FINANZAS
   state              TransactionState  @default(PENDING)
-
-  // BRIEF #030: Memoria Transaccional
   paymentGateway       PaymentGateway    @default(MERCADO_PAGO)
 
   amount               Decimal
   platformFee          Decimal
   sellerPayout         Decimal
 
-  // Trazabilidad Contable (Calculadora Inversa BIND)
   targetNetAmount      Decimal @default(0)
   grossAmount          Decimal @default(0)
   gatewayFeeAmount     Decimal @default(0)
@@ -343,33 +368,21 @@ model Transaction {
   sellerFinalAmount    Decimal @default(0)
 
   mercadoPagoId   String?           @unique
-
-  // BRIEF #041: Identificador de Mercado Inverso
   isReverseMarket Boolean @default(false)
 
-  // CAMPOS DE BORRADO LÓGICO
   deletedByBuyer  Boolean @default(false)
   deletedBySeller Boolean @default(false)
 
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
-  rating          Rating? // (Legacy)
-  review          Review? // (Sistema V2)
-
-  // CHAT ASOCIADO (SPEC #009)
+  rating          Rating?
+  review          Review?
   chatRoom        ChatRoom?
-
-  // Historial de Auditoría (Spec #016 / #017)
   history         TransactionHistory[]
-
-  // TASK 54.1: Integración con logística
   shipment        Shipment?
-
-  // BRIEF #056 (Task 56.2): Cola de reintentos logísticos (1:N, preserva historial de auditoría)
   shipmentQueueEntries ShipmentQueue[]
 
-  // BRIEF #039: Índices para consultas financieras de alta velocidad
   @@index([buyerId])
   @@index([sellerId])
   @@index([state])
@@ -378,16 +391,12 @@ model Transaction {
 // 6.1 Modelo de HISTORIAL DE TRANSACCIONES (Audit Trail)
 model TransactionHistory {
   id              String            @id @default(uuid())
-
   transaction     Transaction       @relation(fields: [transactionId], references: [id])
   transactionId   String
-
-  oldState        TransactionState? // Nullable porque el primer evento no tiene estado previo
+  oldState        TransactionState?
   newState        TransactionState
-
-  actorId         String?           // Quien detonó el cambio (ID usuario, "WEBHOOK_MP", "SYSTEM_CRON")
-  ipAddress       String?           // Registro de IP si aplica
-
+  actorId         String?
+  ipAddress       String?
   createdAt       DateTime          @default(now())
 }
 
@@ -396,55 +405,43 @@ model Rating {
   id              String      @id @default(uuid())
   transaction     Transaction @relation(fields: [transactionId], references: [id])
   transactionId   String      @unique
-
   rater           User        @relation("RaterRatings", fields: [raterId], references: [id])
   raterId         String
   rated           User        @relation("RatedRatings", fields: [ratedId], references: [id])
   ratedId         String
-
   rating          Int
   comment         String?     @db.Text
-
   quality         Int?
   professionalism Int?
   communication   Int?
-
   createdAt       DateTime    @default(now())
   updatedAt       DateTime    @updatedAt
 }
 
 // 8. Modelo de PREGUNTAS (Q&A)
 model Question {
-  id           String    @id @default(uuid())
-  content      String    @db.Text
-
-  answer       String?   @db.Text
-  answeredAt   DateTime?
-
-  isReadByAsker Boolean @default(false)
-
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-
-  product      Product  @relation(fields: [productId], references: [id])
-  productId    String
-
-  asker        User     @relation("AskerQuestions", fields: [askerId], references: [id])
-  askerId      String
+  id            String    @id @default(uuid())
+  content       String    @db.Text
+  answer        String?   @db.Text
+  answeredAt    DateTime?
+  isReadByAsker Boolean   @default(false)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  product       Product   @relation(fields: [productId], references: [id])
+  productId     String
+  asker         User      @relation("AskerQuestions", fields: [askerId], references: [id])
+  askerId       String
 }
 
 // 9. Modelo de RESEÑAS (Review V2)
 model Review {
   id              String      @id @default(uuid())
-
   transaction     Transaction @relation(fields: [transactionId], references: [id])
   transactionId   String      @unique
-
   reviewer        User        @relation("WrittenReviews", fields: [reviewerId], references: [id])
   reviewerId      String
   reviewed        User        @relation("ReceivedReviews", fields: [reviewedId], references: [id])
   reviewedId      String
-
   rating          Int
   comment         String?     @db.Text
   createdAt       DateTime    @default(now())
@@ -453,50 +450,36 @@ model Review {
 // 10. Modelo de REPORTES (Seguridad V2)
 model UserReport {
   id           String    @id @default(uuid())
-
   reporter     User      @relation("ReporterReports", fields: [reporterId], references: [id])
   reporterId   String
-
   reported     User      @relation("ReportedReports", fields: [reportedId], references: [id])
   reportedId   String
-
   reason       String
   details      String?   @db.Text
   status       String    @default("PENDIENTE")
-
   createdAt    DateTime  @default(now())
 }
 
 // 11. SISTEMA DE CHAT (SPEC #009)
 model ChatRoom {
   id              String      @id @default(uuid())
-
-  // Relación opcional con Transacción (Un chat por compra directa)
   transaction     Transaction? @relation(fields: [transactionId], references: [id])
   transactionId   String?      @unique
-
-  // Relación opcional con Mercado Inverso (Varios oferentes pueden abrir chats por una necesidad)
   needListing     NeedListing? @relation(fields: [needListingId], references: [id])
   needListingId   String?
-
   messages        Message[]
-
   createdAt       DateTime    @default(now())
   updatedAt       DateTime    @updatedAt
 }
 
 model Message {
   id            String    @id @default(uuid())
-
   chatRoom      ChatRoom  @relation(fields: [chatRoomId], references: [id])
   chatRoomId    String
-
   sender        User      @relation("SentMessages", fields: [senderId], references: [id])
   senderId      String
-
   content       String    @db.Text
   isRead        Boolean   @default(false)
-
   createdAt     DateTime  @default(now())
 }
 
@@ -507,8 +490,7 @@ model OtpVerification {
   code      String
   expiresAt DateTime
   verified  Boolean  @default(false)
-  attempts  Int      @default(0) // Control de fuerza bruta
-
+  attempts  Int      @default(0)
   createdAt DateTime @default(now())
 
   @@index([phone])
@@ -532,7 +514,7 @@ model Banner {
 model Address {
   id             String               @id @default(uuid())
   street         String
-  number         String?              // Formato alfanumérico por casos "S/N"
+  number         String?
   zipCode        String?
   city           String               @default("Posadas")
   province       String               @default("Misiones")
@@ -544,14 +526,12 @@ model Address {
   // BRIEF #057 (Task 57.2): Clasificación espacial inferida (solo analítica interna)
   inferredType   AddressInferredType?
 
-  // Relaciones
   user           User?                @relation("UserAddresses", fields: [userId], references: [id])
   userId         String?
 
   store          Store?               @relation("StoreAddress", fields: [storeId], references: [id])
   storeId        String?              @unique
 
-  // Historial Logístico (Checkout)
   shipmentsOriginated  Shipment[]     @relation("OriginAddress")
   shipmentsDestined    Shipment[]     @relation("DestinationAddress")
 
@@ -562,25 +542,17 @@ model Address {
 // 15. Modelo de ENVÍOS / TRACKING (Neo Mandados Integration)
 model Shipment {
   id                   String         @id @default(uuid())
-
   transaction          Transaction    @relation(fields: [transactionId], references: [id])
   transactionId        String         @unique
-
   status               ShipmentStatus @default(PENDING)
   trackingNumber       String?        @unique
-
-  // Direcciones Inmutables para el envío
   originAddress        Address        @relation("OriginAddress", fields: [originAddressId], references: [id])
   originAddressId      String
-
   destinationAddress   Address        @relation("DestinationAddress", fields: [destinationAddressId], references: [id])
   destinationAddressId String
-
-  // Datos Tarifarios y Telemétricos
   distanceKm           Float?
   shippingCost         Decimal        @default(0)
   estimatedDelivery    DateTime?
-
   createdAt            DateTime       @default(now())
   updatedAt            DateTime       @updatedAt
 
@@ -593,18 +565,13 @@ model Shipment {
 // 16. Modelo de COLA DE REINTENTOS DE SHIPMENTS
 model ShipmentQueue {
   id              String              @id @default(uuid())
-
   transaction     Transaction         @relation(fields: [transactionId], references: [id])
   transactionId   String
-
-  // Payload sanitizado de la orden (JSON con IDs y coords ofuscadas, jamás PII)
   payload         Json
-
-  attemptCount    Int                 @default(0)      // Intentos fallidos acumulados (máx 5)
-  lastError       String?                              // Último error técnico registrado (sin PII)
-  nextRetryAt     DateTime                             // Próxima ventana de reintento (backoff exponencial + jitter ±10%)
+  attemptCount    Int                 @default(0)
+  lastError       String?
+  nextRetryAt     DateTime
   status          ShipmentQueueStatus @default(PENDING)
-
   createdAt       DateTime            @default(now())
   updatedAt       DateTime            @updatedAt
 
@@ -617,20 +584,80 @@ model ShipmentQueue {
 // 17. Modelo de ARISTAS SOCIALES INFERIDAS
 model SocialEdge {
   id                String   @id @default(uuid())
-
   sourceUser        User     @relation("SocialEdgesFrom", fields: [sourceUserId], references: [id])
   sourceUserId      String
-
   targetUser        User     @relation("SocialEdgesTo", fields: [targetUserId], references: [id])
   targetUserId      String
-
   weight            Int      @default(1)
   lastInteractionAt DateTime @default(now())
-
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
 
   @@unique([sourceUserId, targetUserId])
   @@index([sourceUserId])
   @@index([targetUserId])
+}
+
+// --- BRIEF #058: MOTOR DE ANÁLISIS SOCIOPOLÍTICO (IVIT Y LIQUIDEZ ESTATAL) ---
+
+// 18. Snapshots del Índice de Vulnerabilidad de Infraestructura (Task 58.1)
+model IvitSnapshot {
+  id                  String          @id @default(uuid())
+  zone                String          // Municipio / localidad (ej. "Posadas", "Oberá")
+  category            IvitCategory
+  windowType          AnalyticsWindow @default(DAILY)
+  windowStart         DateTime
+  windowEnd           DateTime
+
+  signalCount         Int             @default(0)
+  baselineAvg         Float           @default(0)
+  relativeVolume      Float           @default(0)
+  baselineVariation   Float           @default(0) // Porcentaje vs línea base histórica
+  ivitScore           Int             @default(0) // Escala 0 - 100
+  level               IvitLevel       @default(NORMAL)
+
+  createdAt           DateTime        @default(now())
+
+  @@unique([zone, category, windowType, windowStart])
+  @@index([zone, windowStart])
+  @@index([level])
+}
+
+// 19. Calendario Configurable de Ciclos de Pago Estatal (Task 58.3)
+model StatePaymentCycle {
+  id           String   @id @default(uuid())
+  name         String   // Ej. "Haberes Activos Administración Pública"
+  cycleType    String   // Ej. "HABERES_ACTIVOS", "PASIVOS_IPS", "AGUINALDO", "BONO"
+  municipality String?  // Null = aplica a toda la provincia de Misiones
+  startDate    DateTime
+  endDate      DateTime
+  isActive     Boolean  @default(true)
+  notes        String?  @db.Text
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([isActive, startDate, endDate])
+}
+
+// 20. Snapshots de Sensibilidad / Liquidez Estatal por Municipio (Task 58.3)
+model StateLiquiditySnapshot {
+  id                    String   @id @default(uuid())
+  municipality          String
+  windowLabel           String
+  cycleType             String
+  isStatePaydayWindow   Boolean  @default(false)
+  windowStart           DateTime
+  windowEnd             DateTime
+
+  orderCount            Int      @default(0)
+  totalVolume           Decimal  @default(0)
+  avgTicket             Decimal  @default(0)
+  relativeVolume        Float    @default(0)
+  variationVsBaseline   Float    @default(0) // Variación % frente a días no vinculados a cobro estatal
+
+  createdAt             DateTime @default(now())
+
+  @@unique([municipality, windowStart, windowEnd])
+  @@index([municipality, windowStart])
 }
