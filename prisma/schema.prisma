@@ -33,6 +33,12 @@ enum ListingType {
   INFOPRODUCTO
 }
 
+// BRIEF #061C (Task 61C.1): Moneda de publicación
+enum Currency {
+  ARS
+  USD
+}
+
 // Estado del ítem
 enum ProductCondition {
   NUEVO
@@ -226,7 +232,7 @@ model RefreshToken {
   @@index([expiresAt])
 }
 
-// 2.0.1 NUEVO: Modelo de BILLETERA DE CUENTAS DE COBRO GUARDADAS (BRIEF #061B - Task 61B.3)
+// 2.0.1 Modelo de BILLETERA DE CUENTAS DE COBRO GUARDADAS (BRIEF #061B - Task 61B.3)
 model BankAccount {
   id           String   @id @default(cuid())
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -307,42 +313,44 @@ model ProfessionalProfile {
   updatedAt       DateTime  @updatedAt
 }
 
-// 4. Modelo de PRODUCTO (Publicación ligada a la Tienda)
+// 4. Modelo de PRODUCTO (Publicación ligada a la Tienda + Multimoneda BRIEF #061C)
 model Product {
-  id              String      @id @default(uuid())
+  id                String      @id @default(uuid())
 
-  store           Store       @relation("StoreProducts", fields: [storeId], references: [id])
-  storeId         String
+  store             Store       @relation("StoreProducts", fields: [storeId], references: [id])
+  storeId           String
 
-  category        Category?   @relation(fields: [categoryId], references: [id])
-  categoryId      String?
+  category          Category?   @relation(fields: [categoryId], references: [id])
+  categoryId        String?
 
   suggestedCategory String?
 
-  type            ListingType @default(PRODUCTO)
+  type              ListingType @default(PRODUCTO)
 
-  title           String
-  description     String      @db.Text
-  price           Float
-  images          String[]
-  status          String      @default("DISPONIBLE")
+  title             String
+  description       String      @db.Text
+  price             Float
+  currency          Currency    @default(ARS)
+  images            String[]
+  status            String      @default("DISPONIBLE")
 
-  stock           Int         @default(1)
+  stock             Int         @default(1)
 
-  condition       ProductCondition?
-  brand           String?
-  model           String?
-  year            Int?
-  mileage         Int?
+  condition         ProductCondition?
+  brand             String?
+  model             String?
+  year              Int?
+  mileage           Int?
 
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
 
-  transactions    Transaction[]
-  questions       Question[]
+  transactions      Transaction[]
+  questions         Question[]
 
   @@index([storeId])
   @@index([status])
+  @@index([currency])
 }
 
 // 5. Modelo de SERVICIO (LEGACY)

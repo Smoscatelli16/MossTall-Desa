@@ -1,33 +1,34 @@
 // src/routes/productRoutes.ts
 import { Router } from 'express';
-import { 
-  getCategories, 
-  getPublicProducts, 
-  getProductDetail, 
-  getUserInventory, 
-  createProduct, 
-  deleteProduct, 
+import {
+  getCategories,
+  getPublicProducts,
+  getProductDetail,
+  getUserInventory,
+  createProduct,
+  deleteProduct,
   updateProduct,
   askQuestion,
-  answerQuestion
+  answerQuestion,
 } from '../controllers/productController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();
 
 // --- RUTAS PÚBLICAS ---
-router.get('/categories', getCategories);       // GET /api/categories
-router.get('/products', getPublicProducts);     // GET /api/products
-router.get('/products/:id', getProductDetail);  // GET /api/products/:123
+router.get('/categories', getCategories);
+router.get('/products', getPublicProducts);
+router.get('/products/:id', getProductDetail);
 
 // --- RUTAS PROTEGIDAS (Requieren Login) ---
-router.get('/user/products', authMiddleware, getUserInventory); // GET /api/user/products
-router.post('/products', authMiddleware, createProduct);        // POST /api/products
-router.delete('/products/:id', authMiddleware, deleteProduct);  // DELETE /api/products/:123
-router.patch('/products/:id', authMiddleware, updateProduct);   // PATCH /api/products/:123
+router.get('/user/products', authMiddleware, getUserInventory);
+router.post('/products', authMiddleware, createProduct);
+router.put('/products/:id', authMiddleware, updateProduct);
+router.patch('/products/:id', authMiddleware, updateProduct);
+router.delete('/products/:id', authMiddleware, deleteProduct);
 
 // --- RUTAS DE PREGUNTAS (Q&A) - BRIEF #029 ---
-router.post('/products/:id/questions', authMiddleware, askQuestion);  // POST /api/products/:id/questions
-router.patch('/questions/:id/answer', authMiddleware, answerQuestion); // PATCH /api/questions/:id/answer
+router.post('/products/:id/questions', authMiddleware, askQuestion);
+router.patch('/questions/:id/answer', authMiddleware, answerQuestion);
 
 export default router;

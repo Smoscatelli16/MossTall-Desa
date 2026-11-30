@@ -4,13 +4,34 @@ import { Prisma } from '@prisma/client';
 import prisma from '../lib/prisma';
 import { AuthRequest } from '../middlewares/authMiddleware';
 
+const ALLOWED_CURRENCIES = ['ARS', 'USD'] as const;
+type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];
+
+const normalizeCurrency = (rawCurrency: unknown): ProductCurrency | null => {
+  if (rawCurrency === undefined || rawCurrency === null || rawCurrency === '') {
+    return 'ARS';
+  }
+  const upper = String(rawCurrency).trim().toUpperCase();
+  if (upper === 'ARS' || upper === 'USD') {
+    return upper;
+  }
+  return null;
+};
+
+const normalizeImagesArray = (rawImages: unknown): string[] => {
+  if (!Array.isArray(rawImages)) return [];
+  return rawImages
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter((url) => url.length > 0);
+};
+
 // --- CATEGORÍAS ---
 export const getCategories = async (req: Request, res: Response) => {
   try {
     const categories = await prisma.category.findMany({
       where: { parentId: null },
       include: { children: true },
-      orderBy: { name: 'asc' }
+      orderBy: { name: 'asc' },
     });
     res.status(200).json(categories);
   } catch (error) {
@@ -22,37 +43,53 @@ export const getCategories = async (req: Request, res: Response) => {
 // --- PRODUCTOS PÚBLICOS (BÚSQUEDA, FILTROS Y PAGINACIÓN) ---
 export const getPublicProducts = async (req: Request, res: Response) => {
   try {
-    const { 
-      search, categoryId, minPrice, maxPrice, sort, 
-      condition, brand, minYear, maxYear, maxKm,
-      page, type // BRIEF #041: Agregados type y page
+    const {
+      search,
+      categoryId,
+      minPrice,
+      maxPrice,
+      sort,
+      condition,
+      brand,
+      minYear,
+      maxYear,
+      maxKm,
+      page,
+      type,
+      currency,
     } = req.query;
 
     const whereClause: Prisma.ProductWhereInput = {
-        status: 'DISPONIBLE',
-        stock: { gt: 0 } 
+      status: 'DISPONIBLE',
+      stock: { gt: 0 },
     };
 
     if (search) {
       const terms = String(search).trim().split(/\s+/);
       if (terms.length > 0) {
-        whereClause.AND = terms.map(term => ({
+        whereClause.AND = terms.map((term) => ({
           OR: [
             { title: { contains: term, mode: 'insensitive' } },
             { description: { contains: term, mode: 'insensitive' } },
             { brand: { contains: term, mode: 'insensitive' } },
-            { model: { contains: term, mode: 'insensitive' } }
-          ]
+            { model: { contains: term, mode: 'insensitive' } },
+          ],
         }));
       }
     }
 
     if (categoryId && categoryId !== '') whereClause.categoryId = String(categoryId);
 
-    // BRIEF #041: Filtro múltiple por tipo
     if (type) {
       const types = String(type).split(',');
       whereClause.type = { in: types as any[] };
+    }
+
+    if (currency) {
+      const upperCurrency = String(currency).trim().toUpperCase();
+      if (upperCurrency === 'ARS' || upperCurrency === 'USD') {
+        whereClause.currency = upperCurrency;
+      }
     }
 
     if (minPrice || maxPrice) {
@@ -61,15 +98,15 @@ export const getPublicProducts = async (req: Request, res: Response) => {
       if (maxPrice) whereClause.price.lte = Number(maxPrice);
     }
 
-    if (condition) whereClause.condition = condition as any; 
+    if (condition) whereClause.condition = condition as any;
     if (brand) whereClause.brand = { contains: String(brand), mode: 'insensitive' };
-    
+
     if (minYear || maxYear) {
       whereClause.year = {};
       if (minYear) whereClause.year.gte = Number(minYear);
       if (maxYear) whereClause.year.lte = Number(maxYear);
     }
-    
+
     if (maxKm) whereClause.mileage = { lte: Number(maxKm) };
 
     let orderBy: Prisma.ProductOrderByWithRelationInput = { createdAt: 'desc' };
@@ -77,45 +114,42 @@ export const getPublicProducts = async (req: Request, res: Response) => {
     if (sort === 'price_desc') orderBy = { price: 'desc' };
     if (sort === 'oldest') orderBy = { createdAt: 'asc' };
 
-    // BRIEF #041: Lógica Estricta de Paginación
     const currentPage = Number(page) || 1;
-    const take = 20; // Límite estricto en memoria
+    const take = 20;
     const skip = (currentPage - 1) * take;
 
-    // Ejecución paralela para rendimiento
     const [products, totalItems] = await Promise.all([
-        prisma.product.findMany({
-            where: whereClause,
-            orderBy: orderBy,
-            take: take,
-            skip: skip,
-            include: {
-                store: { 
-                    select: { 
-                        id: true, 
-                        name: true, 
-                        logoUrl: true, 
-                        type: true,
-                        ownerId: true 
-                    } 
-                },
-                category: { select: { name: true } }
+      prisma.product.findMany({
+        where: whereClause,
+        orderBy: orderBy,
+        take: take,
+        skip: skip,
+        include: {
+          store: {
+            select: {
+              id: true,
+              name: true,
+              logoUrl: true,
+              type: true,
+              ownerId: true,
             },
-        }),
-        prisma.product.count({ where: whereClause })
+          },
+          category: { select: { name: true } },
+        },
+      }),
+      prisma.product.count({ where: whereClause }),
     ]);
 
     const totalPages = Math.ceil(totalItems / take);
 
     res.status(200).json({
-        products,
-        pagination: {
-            currentPage,
-            totalPages,
-            totalItems
-        }
+      products,
+      pagination: {
+        currentPage,
+        totalPages,
+        totalItems,
+      },
     });
-
   } catch (error) {
     console.error('❌ Error crítico en búsqueda:', error);
     res.status(500).json({ error: 'Error interno al obtener los productos.' });
@@ -128,30 +162,41 @@ export const getProductDetail = async (req: Request, res: Response) => {
     const product = await prisma.product.findUnique({
       where: { id: id },
       include: {
-        store: { 
-            select: { 
-                id: true, 
-                name: true, 
-                type: true,
-                ratingAverage: true,
-                totalReviews: true,
-                totalSales: true,
-                owner: { select: { id: true, name: true, email: true } } // Mantenemos acceso al usuario real si hace falta
-            } 
+        store: {
+          select: {
+            id: true,
+            name: true,
+            logoUrl: true,
+            type: true,
+            ratingAverage: true,
+            totalReviews: true,
+            totalSales: true,
+            mpCollectorId: true,
+            mpAccessToken: true,
+            owner: { select: { id: true, name: true, avatarUrl: true } },
+          },
         },
         category: { select: { name: true } },
         questions: {
-            orderBy: { createdAt: 'desc' },
-            include: {
-                asker: { select: { name: true } }
-            }
-        }
+          orderBy: { createdAt: 'desc' },
+          include: {
+            asker: { select: { name: true } },
+          },
+        },
       },
     });
 
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
-    
-    res.status(200).json(product);
+
+    const { mpAccessToken, mpCollectorId, ...safeStore } = product.store;
+
+    res.status(200).json({
+      ...product,
+      store: {
+        ...safeStore,
+        isMpConnected: Boolean(mpCollectorId && mpAccessToken),
+      },
+    });
   } catch (error) {
     console.error('Error al obtener el producto:', error);
     res.status(500).json({ error: 'Error interno al obtener el producto.' });
@@ -164,11 +209,11 @@ export const getUserInventory = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
     const products = await prisma.product.findMany({
-      where: { 
-          store: { ownerId: userId } // Filtramos por las tiendas que pertenecen al usuario
+      where: {
+        store: { ownerId: userId },
       },
       orderBy: { createdAt: 'desc' },
-      include: { store: { select: { name: true, type: true } } }
+      include: { store: { select: { name: true, type: true, logoUrl: true } } },
     });
     res.json(products);
   } catch (error) {
@@ -179,12 +224,24 @@ export const getUserInventory = async (req: AuthRequest, res: Response) => {
 
 export const createProduct = async (req: AuthRequest, res: Response) => {
   try {
-    const { 
-      storeId, title, description, price, images, categoryId, type, 
-      condition, brand, model, year, mileage, stock, 
-      suggestedCategory 
+    const {
+      storeId,
+      title,
+      description,
+      price,
+      currency,
+      images,
+      categoryId,
+      type,
+      condition,
+      brand,
+      model,
+      year,
+      mileage,
+      stock,
+      suggestedCategory,
     } = req.body;
-    
+
     const userId = req.userId;
 
     if (!title || !description || !categoryId || !type || !storeId) {
@@ -194,57 +251,79 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ error: 'No se pudo identificar al usuario.' });
     }
 
-    // --- VALIDACIÓN DE PROPIEDAD DE TIENDA Y TIPO ---
+    const validCurrency = normalizeCurrency(currency);
+    if (!validCurrency) {
+      return res.status(400).json({ error: 'Moneda no válida. Seleccioná ARS o USD.' });
+    }
+
     const store = await prisma.store.findUnique({
-        where: { id: storeId }
+      where: { id: storeId },
     });
 
     if (!store) {
-        return res.status(404).json({ error: 'La tienda seleccionada no existe.' });
+      return res.status(404).json({ error: 'La tienda seleccionada no existe.' });
     }
 
     if (store.ownerId !== userId) {
-        return res.status(403).json({ error: 'No tienes permisos para publicar en esta tienda.' });
+      return res.status(403).json({ error: 'No tienes permisos para publicar en esta tienda.' });
     }
 
-    // Aseguramos que el tipo de producto coincida lógicamente con el tipo de tienda
     if (store.type === 'PRODUCT_STORE' && type !== 'PRODUCTO') {
-         return res.status(400).json({ error: 'Las Tiendas de Productos solo pueden publicar PRODUCTOS físicos.' });
+      return res
+        .status(400)
+        .json({ error: 'Las Tiendas de Productos solo pueden publicar PRODUCTOS físicos.' });
     }
     if (store.type === 'SERVICE_PROFESSIONAL' && type !== 'SERVICIO') {
-         return res.status(400).json({ error: 'Los Perfiles Profesionales solo pueden publicar SERVICIOS.' });
+      return res
+        .status(400)
+        .json({ error: 'Los Perfiles Profesionales solo pueden publicar SERVICIOS.' });
     }
     if (store.type === 'DIGITAL_CREATOR' && type !== 'INFOPRODUCTO') {
-         return res.status(400).json({ error: 'Los Creadores Digitales solo pueden publicar INFOPRODUCTOS.' });
+      return res
+        .status(400)
+        .json({ error: 'Los Creadores Digitales solo pueden publicar INFOPRODUCTOS.' });
     }
-    // ------------------------------------------
 
     let finalPrice = 0;
-    if (price) finalPrice = parseFloat(price);
-
-    if (type === 'PRODUCTO' && (!finalPrice || finalPrice <= 0)) {
-        return res.status(400).json({ error: 'Para vender un Producto Físico, debes colocar un precio válido.' });
+    if (price !== undefined && price !== null && price !== '') {
+      finalPrice = Number(price);
     }
 
-    const parsedYear = year ? parseInt(year) : null;
-    const parsedMileage = mileage ? parseInt(mileage) : null;
+    if (!Number.isFinite(finalPrice) || finalPrice < 0) {
+      return res.status(400).json({ error: 'El precio ingresado no es válido.' });
+    }
+
+    if (type === 'PRODUCTO' && finalPrice <= 0) {
+      return res
+        .status(400)
+        .json({ error: 'Para vender un Producto Físico, debes colocar un precio válido.' });
+    }
+
+    const parsedYear = year ? parseInt(String(year), 10) : null;
+    const parsedMileage = mileage ? parseInt(String(mileage), 10) : null;
+    const orderedImages = normalizeImagesArray(images);
 
     const newProduct = await prisma.product.create({
       data: {
-        title, description, price: finalPrice, images: images || [],
-        storeId: storeId, categoryId, type,
+        title: String(title).trim(),
+        description: String(description).trim(),
+        price: finalPrice,
+        currency: validCurrency,
+        images: orderedImages,
+        storeId: storeId,
+        categoryId,
+        type,
         condition: condition || null,
-        brand: brand || null,
-        model: model || null,
+        brand: brand ? String(brand).trim() : null,
+        model: model ? String(model).trim() : null,
         year: parsedYear,
         mileage: parsedMileage,
-        stock: stock ? parseInt(stock) : 1,
-        suggestedCategory: suggestedCategory || null 
+        stock: stock ? parseInt(String(stock), 10) : 1,
+        suggestedCategory: suggestedCategory ? String(suggestedCategory).trim() : null,
       },
     });
 
     res.status(201).json(newProduct);
-
   } catch (error) {
     console.error('Error al crear producto:', error);
     res.status(500).json({ error: 'Error interno al crear el producto.' });
@@ -256,27 +335,29 @@ export const deleteProduct = async (req: AuthRequest, res: Response) => {
     const { id } = req.params;
     const userId = req.userId;
 
-    const product = await prisma.product.findUnique({ 
-        where: { id },
-        include: { store: true }
+    const product = await prisma.product.findUnique({
+      where: { id },
+      include: { store: true },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
-    if (product.store.ownerId !== userId) return res.status(403).json({ error: 'No tienes permiso.' });
+    if (product.store.ownerId !== userId)
+      return res.status(403).json({ error: 'No tienes permiso.' });
 
     const activeTransactions = await prisma.transaction.count({
-      where: { 
+      where: {
         productId: id,
-        state: { in: ['PENDING', 'PAID_HELD', 'DELIVERY_CONFIRMED', 'DISPUTED'] }
-      }
+        state: { in: ['PENDING', 'PAID_HELD', 'DELIVERY_CONFIRMED', 'DISPUTED'] },
+      },
     });
 
     if (activeTransactions > 0) {
-      return res.status(400).json({ error: 'No puedes eliminar un producto con ventas/trabajos en curso.' });
+      return res
+        .status(400)
+        .json({ error: 'No puedes eliminar un producto con ventas/trabajos en curso.' });
     }
 
     await prisma.product.delete({ where: { id } });
     res.json({ message: 'Producto eliminado.' });
-
   } catch (error) {
     console.error('Error eliminando producto:', error);
     res.status(500).json({ error: 'Error al eliminar producto.' });
@@ -287,22 +368,79 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const userId = req.userId;
-    const { status, stock } = req.body;
+    const {
+      status,
+      stock,
+      title,
+      description,
+      price,
+      currency,
+      images,
+      categoryId,
+      condition,
+      brand,
+      model,
+      year,
+      mileage,
+      suggestedCategory,
+    } = req.body;
 
-    const product = await prisma.product.findUnique({ 
-        where: { id },
-        include: { store: true }
+    const product = await prisma.product.findUnique({
+      where: { id },
+      include: { store: true },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
-    if (product.store.ownerId !== userId) return res.status(403).json({ error: 'No tienes permiso.' });
+    if (product.store.ownerId !== userId)
+      return res.status(403).json({ error: 'No tienes permiso.' });
 
-    const updateData: any = {};
-    if (status) updateData.status = status;
-    if (stock !== undefined) updateData.stock = Number(stock);
+    const updateData: Prisma.ProductUpdateInput = {};
+
+    if (status !== undefined) updateData.status = String(status);
+    if (stock !== undefined) updateData.stock = Math.max(0, Number(stock));
+    if (title !== undefined && String(title).trim()) updateData.title = String(title).trim();
+    if (description !== undefined && String(description).trim()) {
+      updateData.description = String(description).trim();
+    }
+
+    if (price !== undefined && price !== null && price !== '') {
+      const parsedPrice = Number(price);
+      if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+        return res.status(400).json({ error: 'El precio ingresado no es válido.' });
+      }
+      if (product.type === 'PRODUCTO' && parsedPrice <= 0) {
+        return res.status(400).json({ error: 'El precio del producto debe ser mayor a 0.' });
+      }
+      updateData.price = parsedPrice;
+    }
+
+    if (currency !== undefined) {
+      const validCurrency = normalizeCurrency(currency);
+      if (!validCurrency) {
+        return res.status(400).json({ error: 'Moneda no válida. Seleccioná ARS o USD.' });
+      }
+      updateData.currency = validCurrency;
+    }
+
+    if (images !== undefined) {
+      updateData.images = normalizeImagesArray(images);
+    }
+
+    if (categoryId !== undefined && categoryId) {
+      updateData.category = { connect: { id: String(categoryId) } };
+    }
+
+    if (condition !== undefined) updateData.condition = condition || null;
+    if (brand !== undefined) updateData.brand = brand ? String(brand).trim() : null;
+    if (model !== undefined) updateData.model = model ? String(model).trim() : null;
+    if (year !== undefined) updateData.year = year ? parseInt(String(year), 10) : null;
+    if (mileage !== undefined) updateData.mileage = mileage ? parseInt(String(mileage), 10) : null;
+    if (suggestedCategory !== undefined) {
+      updateData.suggestedCategory = suggestedCategory ? String(suggestedCategory).trim() : null;
+    }
 
     const updatedProduct = await prisma.product.update({
       where: { id },
-      data: updateData
+      data: updateData,
     });
 
     res.json(updatedProduct);
@@ -321,22 +459,24 @@ export const askQuestion = async (req: AuthRequest, res: Response) => {
     const askerId = req.userId;
 
     if (!askerId) return res.status(401).json({ error: 'Debes iniciar sesión para preguntar.' });
-    if (!content || content.trim().length < 5) return res.status(400).json({ error: 'La pregunta es muy corta.' });
+    if (!content || content.trim().length < 5)
+      return res.status(400).json({ error: 'La pregunta es muy corta.' });
 
-    const product = await prisma.product.findUnique({ 
-        where: { id: productId },
-        include: { store: true }
+    const product = await prisma.product.findUnique({
+      where: { id: productId },
+      include: { store: true },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
-    if (product.store.ownerId === askerId) return res.status(400).json({ error: 'No puedes preguntarte a ti mismo.' });
+    if (product.store.ownerId === askerId)
+      return res.status(400).json({ error: 'No puedes preguntarte a ti mismo.' });
 
     const newQuestion = await prisma.question.create({
       data: {
         content: content.trim(),
         productId,
-        askerId
+        askerId,
       },
-      include: { asker: { select: { name: true } } }
+      include: { asker: { select: { name: true } } },
     });
 
     res.status(201).json(newQuestion);
@@ -352,24 +492,26 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
     const { answer } = req.body;
     const userId = req.userId;
 
-    if (!answer || answer.trim().length < 2) return res.status(400).json({ error: 'La respuesta es inválida.' });
+    if (!answer || answer.trim().length < 2)
+      return res.status(400).json({ error: 'La respuesta es inválida.' });
 
-    const question = await prisma.question.findUnique({ 
+    const question = await prisma.question.findUnique({
       where: { id: questionId },
-      include: { product: { include: { store: true } } } 
+      include: { product: { include: { store: true } } },
     });
 
     if (!question) return res.status(404).json({ error: 'Pregunta no encontrada.' });
-    if (question.product.store.ownerId !== userId) return res.status(403).json({ error: 'Solo el dueño de la tienda puede responder.' });
+    if (question.product.store.ownerId !== userId)
+      return res.status(403).json({ error: 'Solo el dueño de la tienda puede responder.' });
     if (question.answer) return res.status(400).json({ error: 'Esta pregunta ya fue respondida.' });
 
     const updatedQuestion = await prisma.question.update({
       where: { id: questionId },
-      data: { 
+      data: {
         answer: answer.trim(),
         answeredAt: new Date(),
-        isReadByAsker: false // Para notificar al comprador en su dashboard
-      }
+        isReadByAsker: false,
+      },
     });
 
     res.json(updatedQuestion);
