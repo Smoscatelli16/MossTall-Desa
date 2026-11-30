@@ -1,20 +1,31 @@
 // src/routes/userRoutes.ts
 import { Router } from 'express';
-import { 
-    getDashboard, 
-    getUserProfile, 
-    updateUserProfile, 
-    getPublicProfile,
-    getBankingDetails,
-    updateBankingDetails,
-    getMyNeeds,
-    getMyAddresses,
-    createMyAddress,
-    deleteMyAddress
+import {
+  getMe,
+  completeOnboardingProfile,
+  updateMyAvatar,
+  getDashboard,
+  getUserProfile,
+  updateUserProfile,
+  getPublicProfile,
+  getBankingDetails,
+  updateBankingDetails,
+  getMyBankAccounts,
+  createBankAccount,
+  deleteBankAccount,
+  getMyNeeds,
+  getMyAddresses,
+  createMyAddress,
+  deleteMyAddress,
 } from '../controllers/userController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();
+
+// 0. PERFIL OPERATIVO, ONBOARDING POST-GOOGLE Y AVATAR (BRIEF #061B)
+router.get('/user/me', authMiddleware, getMe);
+router.put('/user/onboarding-profile', authMiddleware, completeOnboardingProfile);
+router.patch('/user/avatar', authMiddleware, updateMyAvatar);
 
 // 1. DASHBOARD INTEGRAL
 router.get('/user/dashboard', authMiddleware, getDashboard);
@@ -26,9 +37,12 @@ router.put('/user/profile', authMiddleware, updateUserProfile);
 // 3. PERFIL PÚBLICO (VISTA CLIENTE)
 router.get('/user/:userId/public-profile', getPublicProfile);
 
-// 4. SISTEMA BANCARIO (CBU/CVU)
+// 4. SISTEMA BANCARIO LEGACY + BILLETERA DE CUENTAS GUARDADAS (BRIEF #061B)
 router.get('/user/banking', authMiddleware, getBankingDetails);
 router.patch('/user/banking', authMiddleware, updateBankingDetails);
+router.get('/user/bank-accounts', authMiddleware, getMyBankAccounts);
+router.post('/user/bank-accounts', authMiddleware, createBankAccount);
+router.delete('/user/bank-accounts/:id', authMiddleware, deleteBankAccount);
 
 // 5. MIS PEDIDOS (MERCADO INVERSO)
 router.get('/user/needs', authMiddleware, getMyNeeds);

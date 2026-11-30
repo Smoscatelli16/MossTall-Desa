@@ -137,10 +137,11 @@ model User {
   email               String    @unique
   password            String?   // Opcional para soportar Google OAuth
   name                String?
+  avatarUrl           String?   // BRIEF #061B (Task 61B.2): Foto de perfil (Sync Google o subida propia)
   role                Role      @default(USER)
 
   // -- EMPALME KYC Y BLINDAJE LEGAL --
-  dni                 String?   @unique // KYC Progresivo: Se llena más adelante al crear Tienda
+  dni                 String?   @unique // KYC Progresivo: Se llena en onboarding o al crear Tienda
   phone               String?   @unique // TASK 49.2: Unicidad validada
   birthDate           DateTime? // TASK 52.3: Validación de mayoría de edad (+18)
 
@@ -191,7 +192,7 @@ model User {
   // RELACIONES DE CHAT (SPEC #009)
   sentMessages        Message[]     @relation("SentMessages")
 
-  // TASK 54.1: Direcciones guardadas del usuario para checkout
+  // TASK 54.1: Direcciones guardadas del usuario para checkout y onboarding
   addresses           Address[]     @relation("UserAddresses")
 
   // BRIEF #057 (Task 57.3): Aristas del Grafo Social Latente (Uso Interno)
@@ -201,11 +202,14 @@ model User {
   // BRIEF #061A (Task 61A.2): Refresh Tokens para sesión persistente
   refreshTokens       RefreshToken[]
 
+  // BRIEF #061B (Task 61B.3): Billetera de cuentas bancarias / billeteras guardadas
+  bankAccounts        BankAccount[]
+
   // BRIEF #039: Índices para búsquedas rápidas por email
   @@index([email])
 }
 
-// 2.0 NUEVO: Modelo de REFRESH TOKENS PERSISTENTES (BRIEF #061A - Task 61A.2)
+// 2.0 Modelo de REFRESH TOKENS PERSISTENTES (BRIEF #061A - Task 61A.2)
 model RefreshToken {
   id                  String    @id @default(uuid())
   tokenHash           String    @unique
@@ -222,7 +226,24 @@ model RefreshToken {
   @@index([expiresAt])
 }
 
-// 2.1 NUEVO: Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT BRIEF #060)
+// 2.0.1 NUEVO: Modelo de BILLETERA DE CUENTAS DE COBRO GUARDADAS (BRIEF #061B - Task 61B.3)
+model BankAccount {
+  id           String   @id @default(cuid())
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId       String
+  label        String   // Ej: "Mercado Pago Principal", "Banco Macro"
+  bankOrWallet String?  // Entidad bancaria o billetera
+  cbuOrCvu     String?  // Exactamente 22 dígitos numéricos
+  alias        String?  // Entre 6 y 20 caracteres alfanuméricos con puntos/guiones
+  holderName   String   // Titular de la cuenta
+  cuitOrDni    String?
+  isDefault    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+}
+
+// 2.1 Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT BRIEF #060 + AVATAR BRIEF #061B)
 model Store {
   id                  String      @id @default(uuid())
 

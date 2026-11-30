@@ -23,16 +23,39 @@ const extractClientIp = (req: Request): string | null => {
   return req.socket.remoteAddress || null;
 };
 
+// BRIEF #061B (Task 61B.1): Calcula si el usuario ya completó teléfono, DNI y al menos una dirección
+const computeIsProfileComplete = async (user: {
+  id: string;
+  phone: string | null;
+  dni: string | null;
+}): Promise<boolean> => {
+  if (!user.phone || !user.dni) return false;
+  const addressCount = await prisma.address.count({ where: { userId: user.id } });
+  return addressCount > 0;
+};
+
 const issueSessionTokens = async (
-  user: { id: string; email: string; name: string | null; role: string; isEmailVerified: boolean },
+  user: {
+    id: string;
+    email: string;
+    name: string | null;
+    role: string;
+    isEmailVerified: boolean;
+    avatarUrl: string | null;
+    phone: string | null;
+    dni: string | null;
+  },
   req: Request
 ) => {
+  const isProfileComplete = await computeIsProfileComplete(user);
+
   const accessToken = jwt.sign(
     {
       userId: user.id,
       email: user.email,
       role: user.role,
       isEmailVerified: user.isEmailVerified,
+      isProfileComplete,
     },
     JWT_SECRET,
     { expiresIn: ACCESS_TOKEN_TTL }
@@ -55,12 +78,15 @@ const issueSessionTokens = async (
   return {
     token: accessToken,
     refreshToken: rawRefreshToken,
+    isProfileComplete,
     user: {
       id: user.id,
       email: user.email,
       name: user.name,
       role: user.role,
       isEmailVerified: user.isEmailVerified,
+      avatarUrl: user.avatarUrl,
+      isProfileComplete,
     },
   };
 };
@@ -98,7 +124,7 @@ const sendVerificationEmailAsync = (email: string, name: string | null, activati
   });
 };
 
-// --- 1. REGISTRO ÁGIL (TASK 61A.3: Emite sesión inmediata y envía confirmación en paralelo) ---
+// --- 1. REGISTRO ÁGIL (TASK 61A.3) ---
 export const register = async (req: Request, res: Response) => {
   try {
     const { email, name, password, phone, otp, termsAccepted, turnstileToken, birthDate } = req.body;
@@ -187,10 +213,8 @@ export const register = async (req: Request, res: Response) => {
       },
     });
 
-    // Despacho no bloqueante del correo de verificación
     sendVerificationEmailAsync(newUser.email, newUser.name, activationToken);
 
-    // Emitir sesión activa inmediata (Task 61A.3)
     const session = await issueSessionTokens(newUser, req);
 
     return res.status(201).json({
@@ -214,7 +238,7 @@ export const register = async (req: Request, res: Response) => {
   }
 };
 
-// --- 2. LOGIN CON EMISIÓN DE ACCESS + REFRESH TOKEN (TASK 61A.2 / 61A.3) ---
+// --- 2. LOGIN CON EMISIÓN DE ACCESS + REFRESH TOKEN + isProfileComplete ---
 export const login = async (req: Request, res: Response) => {
   try {
     const { email, password } = req.body;
@@ -270,7 +294,6 @@ export const refreshSession = async (req: Request, res: Response) => {
       return res.status(401).json({ code: 'REFRESH_INVALID', error: 'Sesión inválida.' });
     }
 
-    // Detección de reuso de token ya rotado/revocado: invalidar todas las sesiones del usuario
     if (storedToken.revokedAt) {
       await prisma.refreshToken.updateMany({
         where: { userId: storedToken.userId, revokedAt: null },
@@ -291,7 +314,6 @@ export const refreshSession = async (req: Request, res: Response) => {
         .json({ code: 'REFRESH_EXPIRED', error: 'La sesión caducó. Iniciá sesión nuevamente.' });
     }
 
-    // Rotar token atómicamente
     const newRawRefresh = crypto.randomBytes(48).toString('hex');
     const newHash = hashToken(newRawRefresh);
     const nextExpiresAt = new Date(Date.now() + REFRESH_TOKEN_DAYS * 24 * 60 * 60 * 1000);
@@ -315,12 +337,15 @@ export const refreshSession = async (req: Request, res: Response) => {
       }),
     ]);
 
+    const isProfileComplete = await computeIsProfileComplete(storedToken.user);
+
     const accessToken = jwt.sign(
       {
         userId: storedToken.user.id,
         email: storedToken.user.email,
         role: storedToken.user.role,
         isEmailVerified: storedToken.user.isEmailVerified,
+        isProfileComplete,
       },
       JWT_SECRET,
       { expiresIn: ACCESS_TOKEN_TTL }
@@ -329,12 +354,15 @@ export const refreshSession = async (req: Request, res: Response) => {
     return res.status(200).json({
       token: accessToken,
       refreshToken: newRawRefresh,
+      isProfileComplete,
       user: {
         id: storedToken.user.id,
         email: storedToken.user.email,
         name: storedToken.user.name,
         role: storedToken.user.role,
         isEmailVerified: storedToken.user.isEmailVerified,
+        avatarUrl: storedToken.user.avatarUrl,
+        isProfileComplete,
       },
     });
   } catch (error) {
@@ -343,7 +371,7 @@ export const refreshSession = async (req: Request, res: Response) => {
   }
 };
 
-// --- 4. CIERRE DE SESIÓN Y REVOCACIÓN EXPLÍCITA (TASK 61A.2) ---
+// --- 4. CIERRE DE SESIÓN Y REVOCACIÓN EXPLÍCITA ---
 export const logout = async (req: Request, res: Response) => {
   try {
     const { refreshToken } = req.body as { refreshToken?: string };
@@ -363,7 +391,7 @@ export const logout = async (req: Request, res: Response) => {
   }
 };
 
-// --- 5. INTERCAMBIO / SINCRONIZACIÓN DE GOOGLE OAUTH (SUPABASE -> BACKEND) (TASK 61A.1) ---
+// --- 5. INTERCAMBIO GOOGLE OAUTH + SYNC DE AVATAR DE GMAIL + isProfileComplete (TASKS 61A.1 / 61B.1 / 61B.2) ---
 export const googleOAuthSync = async (req: Request, res: Response) => {
   try {
     const { supabaseAccessToken } = req.body as { supabaseAccessToken?: string };
@@ -384,7 +412,6 @@ export const googleOAuthSync = async (req: Request, res: Response) => {
         .json({ error: 'Configuración de Supabase incompleta en el servidor.' });
     }
 
-    // Validar el access token directamente contra Supabase Auth API
     const sbUserRes = await fetch(`${supabaseUrl.replace(/\/$/, '')}/auth/v1/user`, {
       headers: {
         Authorization: `Bearer ${supabaseAccessToken}`,
@@ -410,6 +437,13 @@ export const googleOAuthSync = async (req: Request, res: Response) => {
       sbUser?.user_metadata?.name ||
       email.split('@')[0];
 
+    const googleAvatarRaw =
+      sbUser?.user_metadata?.avatar_url || sbUser?.user_metadata?.picture || null;
+    const googleAvatar =
+      typeof googleAvatarRaw === 'string' && googleAvatarRaw.trim().startsWith('http')
+        ? googleAvatarRaw.trim()
+        : null;
+
     let user = await prisma.user.findUnique({ where: { email } });
 
     if (!user) {
@@ -417,6 +451,7 @@ export const googleOAuthSync = async (req: Request, res: Response) => {
         data: {
           email,
           name: String(fullName).trim(),
+          avatarUrl: googleAvatar,
           password: null,
           isEmailVerified: true,
           termsAccepted: true,
@@ -426,11 +461,18 @@ export const googleOAuthSync = async (req: Request, res: Response) => {
           registrationIp: extractClientIp(req),
         },
       });
-    } else if (!user.isEmailVerified) {
-      user = await prisma.user.update({
-        where: { id: user.id },
-        data: { isEmailVerified: true },
-      });
+    } else {
+      const updates: { isEmailVerified?: boolean; avatarUrl?: string } = {};
+      if (!user.isEmailVerified) updates.isEmailVerified = true;
+      // Solo heredamos foto de Gmail si el usuario aún no tiene avatar personalizado
+      if (!user.avatarUrl && googleAvatar) updates.avatarUrl = googleAvatar;
+
+      if (Object.keys(updates).length > 0) {
+        user = await prisma.user.update({
+          where: { id: user.id },
+          data: updates,
+        });
+      }
     }
 
     const session = await issueSessionTokens(user, req);
@@ -441,7 +483,7 @@ export const googleOAuthSync = async (req: Request, res: Response) => {
   }
 };
 
-// --- 6. VERIFICACIÓN DE EMAIL Y REENVÍO (TASK 61A.3) ---
+// --- 6. VERIFICACIÓN DE EMAIL Y REENVÍO ---
 export const verifyEmail = async (req: Request, res: Response) => {
   try {
     const token = String(req.query.token || req.body?.token || '').trim();
