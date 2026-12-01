@@ -13,9 +13,28 @@ const maskDigits = (val?: string | null): string | null => {
   return `•••• •••• •••• •••• ${digits.slice(-4)}`;
 };
 
-// Sanitización estricta para endpoints PÚBLICOS (Brief #061B: nunca expone CBU/CVU completo ni tokens MP)
+const cleanHttpUrl = (raw: unknown): string | null => {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return /^https?:\/\/.+/i.test(trimmed) ? trimmed : null;
+};
+
+// Sanitización estricta para endpoints PÚBLICOS (Brief #061B + #062A: nunca expone CBU/CVU, tokens MP ni evidencias KYC)
 const sanitizeStorePublic = <T extends Record<string, any>>(store: T) => {
-  const { mpAccessToken, mpRefreshToken, cbu, cvu, alias, ...safeStore } = store;
+  const {
+    mpAccessToken,
+    mpRefreshToken,
+    cbu,
+    cvu,
+    alias,
+    kycDniFrontUrl,
+    kycDniBackUrl,
+    kycSelfieUrl,
+    kycFallbackReason,
+    kycSubmittedAt,
+    ...safeStore
+  } = store;
+
   return {
     ...safeStore,
     hasBankAccount: Boolean(cbu || cvu || alias),
@@ -23,13 +42,14 @@ const sanitizeStorePublic = <T extends Record<string, any>>(store: T) => {
   };
 };
 
-// Sanitización para el PROPIETARIO autenticado (nunca expone tokens cifrados MP, sí metadata bancaria)
+// Sanitización para el PROPIETARIO autenticado (oculta tokens cifrados MP, incluye estado de evidencias KYC)
 const sanitizeStoreOwner = <T extends Record<string, any>>(store: T) => {
   const { mpAccessToken, mpRefreshToken, ...safeStore } = store;
   return {
     ...safeStore,
     maskedCbuOrCvu: maskDigits(store.cbu || store.cvu),
     hasBankAccount: Boolean(store.cbu || store.cvu || store.alias),
+    hasKycDocuments: Boolean(store.kycDniFrontUrl && store.kycSelfieUrl),
     isMpConnected: Boolean(store.mpCollectorId && mpAccessToken),
   };
 };
@@ -108,7 +128,7 @@ export const getStoreById = async (req: Request, res: Response) => {
   }
 };
 
-// 4. CREAR TIENDA CON MURO KYC, LOGO 1:1 Y BILLETERA DE CUENTAS GUARDADAS (BRIEF #061B)
+// 4. CREAR TIENDA CON MURO KYC (DNI + SELFIE + REVISIÓN MANUAL ADMIN), LOGO 1:1 Y BILLETERA (BRIEF #062A)
 export const createStore = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -129,6 +149,11 @@ export const createStore = async (req: AuthRequest, res: Response) => {
       bankOrWallet,
       holderName,
       cuitOrDni,
+      kycDniFrontUrl,
+      kycDniBackUrl,
+      kycSelfieUrl,
+      kycOcrPassed,
+      kycFallbackReason,
     } = req.body;
 
     if (!name || !String(name).trim()) {
@@ -179,11 +204,33 @@ export const createStore = async (req: AuthRequest, res: Response) => {
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado.' });
 
     const cleanDni = dni ? String(dni).replace(/\D/g, '') : null;
-    if (!user.dni && !cleanDni) {
+    const validFrontUrl = cleanHttpUrl(kycDniFrontUrl);
+    const validBackUrl = cleanHttpUrl(kycDniBackUrl);
+    const validSelfieUrl = cleanHttpUrl(kycSelfieUrl);
+
+    // TASK 62A.4: Verificamos si el titular ya tiene una tienda previa verificada con documentación KYC
+    const priorVerifiedKyc = await prisma.store.findFirst({
+      where: {
+        ownerId: userId,
+        isMerchantVerified: true,
+        kycDniFrontUrl: { not: null },
+        kycSelfieUrl: { not: null },
+      },
+      select: {
+        kycDniFrontUrl: true,
+        kycDniBackUrl: true,
+        kycSelfieUrl: true,
+      },
+    });
+
+    const hasNewKycBundle = Boolean(validFrontUrl && validSelfieUrl);
+    const hasIdentityNumber = Boolean(user.dni || cleanDni);
+
+    if (!priorVerifiedKyc && (!hasNewKycBundle || !hasIdentityNumber)) {
       return res.status(403).json({
         error: 'KYC_REQUIRED',
         message:
-          'Por normativas de prevención de fraude y Fideicomiso, necesitamos validar tu identidad antes de habilitar tus cobros.',
+          'Por normativas de prevención de fraude y Fideicomiso, necesitamos validar tu identidad con foto de tu DNI y una selfie antes de abrir tu tienda.',
       });
     }
 
@@ -203,8 +250,20 @@ export const createStore = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const cleanedLogoUrl =
-      logoUrl && /^https?:\/\/.+/i.test(String(logoUrl).trim()) ? String(logoUrl).trim() : null;
+    const cleanedLogoUrl = cleanHttpUrl(logoUrl);
+
+    // Si el OCR/validación automática aprobó (o ya tiene KYC verificado previo), se marca verificada;
+    // caso contrario (fallback de cámara/luz/OCR), entra a la cola manual de /admin (isMerchantVerified: false).
+    const shouldAutoVerify = priorVerifiedKyc ? true : kycOcrPassed === true;
+    const finalFrontUrl = validFrontUrl || priorVerifiedKyc?.kycDniFrontUrl || null;
+    const finalBackUrl = validBackUrl || priorVerifiedKyc?.kycDniBackUrl || null;
+    const finalSelfieUrl = validSelfieUrl || priorVerifiedKyc?.kycSelfieUrl || null;
+    const finalFallbackReason =
+      !shouldAutoVerify && typeof kycFallbackReason === 'string' && kycFallbackReason.trim()
+        ? kycFallbackReason.trim().slice(0, 240)
+        : !shouldAutoVerify
+          ? 'Revisión manual solicitada desde carga KYC.'
+          : null;
 
     const result = await prisma.$transaction(async (tx) => {
       if (!user.dni && cleanDni) {
@@ -214,7 +273,6 @@ export const createStore = async (req: AuthRequest, res: Response) => {
         });
       }
 
-      // Opción "+ Cargar nueva cuenta" guardándola simultáneamente en BankAccount (Task 61B.3)
       if (!bankAccountId && saveToWallet) {
         const existingCount = await tx.bankAccount.count({ where: { userId } });
         await tx.bankAccount.create({
@@ -247,14 +305,22 @@ export const createStore = async (req: AuthRequest, res: Response) => {
           cvu: finalCvu,
           alias: finalAlias,
           ownerId: userId,
-          isMerchantVerified: true,
+          isMerchantVerified: shouldAutoVerify,
+          kycDniFrontUrl: finalFrontUrl,
+          kycDniBackUrl: finalBackUrl,
+          kycSelfieUrl: finalSelfieUrl,
+          kycFallbackReason: finalFallbackReason,
+          kycSubmittedAt: hasNewKycBundle ? new Date() : null,
         },
       });
 
       return newStore;
     });
 
-    res.status(201).json(sanitizeStoreOwner(result));
+    res.status(201).json({
+      ...sanitizeStoreOwner(result),
+      kycReviewStatus: result.isMerchantVerified ? 'VERIFIED' : 'PENDING_MANUAL_REVIEW',
+    });
   } catch (error: any) {
     if (error.code === 'P2002' && error.meta?.target?.includes('dni')) {
       return res

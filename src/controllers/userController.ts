@@ -374,7 +374,7 @@ export const updateUserProfile = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 4. PERFIL PÚBLICO (VISTA CLIENTE — ZERO-PII / SIN DATOS BANCARIOS NI DNI/TELÉFONO)
+// 4. PERFIL PÚBLICO (VISTA CLIENTE — ZERO-PII / INCLUYE avatarUrl Y currency, SIN DATOS PRIVADOS)
 export const getPublicProfile = async (req: Request, res: Response) => {
   try {
     const { userId } = req.params;
@@ -411,6 +411,7 @@ export const getPublicProfile = async (req: Request, res: Response) => {
                 id: true,
                 title: true,
                 price: true,
+                currency: true,
                 type: true,
                 images: true,
                 category: { select: { name: true } },

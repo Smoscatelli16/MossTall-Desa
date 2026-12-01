@@ -89,7 +89,7 @@ export const getAdminOverview = async (req: AuthRequest, res: Response): Promise
 };
 
 // ============================================================================
-// TASK 59.1: AUDITORÍA KYC MANUAL Y COLA DE EXCEPCIONES (COMERCIOS)
+// TASK 59.1 / 62A.4: AUDITORÍA KYC MANUAL Y COLA DE EXCEPCIONES (COMERCIOS)
 // ============================================================================
 export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -113,6 +113,11 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
         logoUrl: true,
         type: true,
         isMerchantVerified: true,
+        kycDniFrontUrl: true,
+        kycDniBackUrl: true,
+        kycSelfieUrl: true,
+        kycFallbackReason: true,
+        kycSubmittedAt: true,
         cbu: true,
         cvu: true,
         alias: true,
@@ -155,6 +160,13 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
       logoUrl: store.logoUrl,
       type: store.type,
       isMerchantVerified: store.isMerchantVerified,
+      kycEvidence: {
+        dniFrontUrl: store.kycDniFrontUrl || null,
+        dniBackUrl: store.kycDniBackUrl || null,
+        selfieUrl: store.kycSelfieUrl || null,
+        fallbackReason: store.kycFallbackReason || null,
+        submittedAt: store.kycSubmittedAt || null,
+      },
       payoutSummary: {
         hasPayoutAccount: Boolean(store.cvu || store.cbu || store.alias),
         cvuMasked: maskAccount(store.cvu),
@@ -457,7 +469,6 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       return;
     }
 
-    // Idempotencia: si ya alcanzó el estado objetivo, retornar sin volver a ejecutar transferencias
     if (transaction.state === action) {
       res.json({
         message: `La orden ya se encontraba en estado ${action} (idempotente).`,
@@ -553,7 +564,6 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
     const cleanNote = note ? ` | Nota: ${note.trim().slice(0, 140)}` : '';
     const actorAudit = `${forensicTag}${cleanNote}`.slice(0, 240);
 
-    // Transacción atómica Prisma: actualiza estado financiero, repone stock si reembolsa y deja traza
     const updatedTx = await prisma.$transaction(async (tx) => {
       const updated = await tx.transaction.update({
         where: { id: transaction.id },
@@ -676,7 +686,6 @@ export const confirmAssistedShipmentDelivery = async (
     const cleanNote = note ? ` | ${note.trim().slice(0, 100)}` : '';
     const actorAudit = `ADMIN_${operatorId}_ASSISTED_DELIVERY${cleanNote}`.slice(0, 240);
 
-    // Transacción atómica: evita "paquete entregado con dinero trabado"
     const result = await prisma.$transaction(async (tx) => {
       const updatedShipment = await tx.shipment.update({
         where: { id: shipment.id },
@@ -803,7 +812,6 @@ export const getIntelligenceDashboard = async (
       prisma.socialEdge.count(),
     ]);
 
-    // Distribución agregada de domicilios inferidos (Brief #057)
     const addressDistribution = {
       HOME_ADDRESS: 0,
       WORK_ADDRESS: 0,
@@ -818,7 +826,6 @@ export const getIntelligenceDashboard = async (
       else addressDistribution.UNCLASSIFIED = row._count.id;
     }
 
-    // Nodos del grafo social representados por hash corto anónimo (cumplimiento Ley 25.326)
     const anonymizedEdges = topSocialEdges.map((edge) => ({
       id: edge.id,
       sourceNode: `USR-${edge.sourceUserId.slice(-6).toUpperCase()}`,

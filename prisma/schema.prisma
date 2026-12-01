@@ -249,7 +249,7 @@ model BankAccount {
   @@index([userId])
 }
 
-// 2.1 Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT BRIEF #060 + AVATAR BRIEF #061B)
+// 2.1 Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT #060 + AVATAR #061B + KYC #062A)
 model Store {
   id                  String      @id @default(uuid())
 
@@ -262,8 +262,13 @@ model Store {
 
   type                StoreType
 
-  // TASK 53.4: Disparador de KYC Progresivo (Merchant Wall)
+  // TASK 53.4 / 62A.4: Disparador de KYC Progresivo y evidencia documental privada
   isMerchantVerified  Boolean     @default(false)
+  kycDniFrontUrl      String?
+  kycDniBackUrl       String?
+  kycSelfieUrl        String?
+  kycFallbackReason   String?
+  kycSubmittedAt      DateTime?
 
   // -- DATOS BANCARIOS DESACOPLADOS DEL USUARIO --
   cbu                 String?
