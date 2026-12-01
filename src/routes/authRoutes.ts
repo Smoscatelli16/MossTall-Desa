@@ -8,8 +8,8 @@ import {
   googleOAuthSync,
   verifyEmail,
   resendVerificationEmail,
-} from '../controllers/authController';
-import { sendOtp, verifyOtp } from '../controllers/otpController';
+} from '../controllers/auth/authController';
+import { sendOtp, verifyOtp } from '../controllers/auth/otpController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();

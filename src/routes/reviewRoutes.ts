@@ -1,6 +1,6 @@
 // src/routes/reviewRoutes.ts
 import { Router } from 'express';
-import { createReview } from '../controllers/reviewController';
+import { createReview } from '../controllers/stores/reviewController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();

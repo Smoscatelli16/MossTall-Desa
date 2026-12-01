@@ -4,12 +4,12 @@ import { authMiddleware } from '../middlewares/authMiddleware';
 import {
   getMercadoPagoOAuthUrl,
   handleMercadoPagoOAuthCallback,
-} from '../controllers/mpOAuthController';
+} from '../controllers/auth/mpOAuthController';
 import {
   quoteCheckoutBreakdown,
   processMercadoPagoBrick,
-} from '../controllers/paymentController';
-import { handleMercadoPagoWebhook } from '../controllers/webhookController';
+} from '../controllers/commerce/paymentController';
+import { handleMercadoPagoWebhook } from '../controllers/commerce/webhookController';
 
 const router = Router();
 

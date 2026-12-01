@@ -1,8 +1,8 @@
-// src/controllers/productController.ts
+// src/controllers/stores/productController.ts
 import { Request, Response } from 'express';
 import { Prisma } from '@prisma/client';
-import prisma from '../lib/prisma';
-import { AuthRequest } from '../middlewares/authMiddleware';
+import prisma from '../../lib/prisma';
+import { AuthRequest } from '../../middlewares/authMiddleware';
 
 const ALLOWED_CURRENCIES = ['ARS', 'USD'] as const;
 type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];

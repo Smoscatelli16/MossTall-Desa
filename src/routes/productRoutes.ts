@@ -10,7 +10,7 @@ import {
   updateProduct,
   askQuestion,
   answerQuestion,
-} from '../controllers/productController';
+} from '../controllers/stores/productController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();

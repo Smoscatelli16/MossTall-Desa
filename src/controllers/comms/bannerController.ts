@@ -1,22 +1,21 @@
-// src/controllers/bannerController.ts
+// src/controllers/comms/bannerController.ts
 import { Request, Response } from 'express';
-import prisma from '../lib/prisma';
+import prisma from '../../lib/prisma';
 
 export const createBanner = async (req: Request, res: Response) => {
   try {
     const { title, targetUrl } = req.body;
-    
-    // Bypass de TypeScript: Le indicamos que req tendrá la propiedad files inyectada por Multer
+
     const files = (req as any).files;
 
     if (!files?.desktopImage || !files?.mobileImage) {
       return res.status(400).json({ error: 'Se requieren ambas imágenes (desktop y mobile).' });
     }
 
-    // Aquí iría la integración con Cloudinary (o el storage que uses)
-    // Asumimos que el middleware ya adjuntó las URLs en la propiedad cloudinaryUrl o path
-    const desktopImageUrl = files.desktopImage[0].cloudinaryUrl || files.desktopImage[0].path || 'url_mock_desktop';
-    const mobileImageUrl = files.mobileImage[0].cloudinaryUrl || files.mobileImage[0].path || 'url_mock_mobile';
+    const desktopImageUrl =
+      files.desktopImage[0].cloudinaryUrl || files.desktopImage[0].path || 'url_mock_desktop';
+    const mobileImageUrl =
+      files.mobileImage[0].cloudinaryUrl || files.mobileImage[0].path || 'url_mock_mobile';
 
     const newBanner = await prisma.banner.create({
       data: {
@@ -39,9 +38,9 @@ export const getActiveBanners = async (_req: Request, res: Response) => {
   try {
     const activeBanners = await prisma.banner.findMany({
       where: { isActive: true },
-      orderBy: { createdAt: 'desc' }
+      orderBy: { createdAt: 'desc' },
     });
-    
+
     res.status(200).json(activeBanners);
   } catch (error) {
     console.error('Error obteniendo banners:', error);

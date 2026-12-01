@@ -1,10 +1,7 @@
-// src/controllers/userController.ts
+// src/controllers/users/userProfileController.ts
 import { Request, Response } from 'express';
-import prisma from '../lib/prisma';
-import { AuthRequest } from '../middlewares/authMiddleware';
-
-const EXACT_22_DIGITS = /^\d{22}$/;
-const ALIAS_REGEX = /^[a-zA-Z0-9.-]{6,20}$/;
+import prisma from '../../lib/prisma';
+import { AuthRequest } from '../../middlewares/authMiddleware';
 
 const normalizeArgentinePhone = (rawPhone: string): string | null => {
   let digits = String(rawPhone || '').replace(/\D/g, '');
@@ -22,7 +19,6 @@ const normalizeArgentinePhone = (rawPhone: string): string | null => {
   return `+54${digits}`;
 };
 
-// 0. OBTENER PERFIL OPERATIVO DEL USUARIO AUTENTICADO (BRIEF #061B - Task 61B.1 / 61B.2)
 export const getMe = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -81,7 +77,6 @@ export const getMe = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 0.1 COMPLETAR PERFIL OPERATIVO POST-GOOGLE (BRIEF #061B - Task 61B.1)
 export const completeOnboardingProfile = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -209,7 +204,6 @@ export const completeOnboardingProfile = async (req: AuthRequest, res: Response)
   }
 };
 
-// 0.2 ACTUALIZAR AVATAR DEL USUARIO (BRIEF #061B - Task 61B.2)
 export const updateMyAvatar = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -243,7 +237,6 @@ export const updateMyAvatar = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 1. DASHBOARD INTEGRAL (MÉTRICAS FINANCIERAS Y GESTIÓN DE ÓRDENES - BRIEF #025)
 export const getDashboard = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -325,7 +318,6 @@ export const getDashboard = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 2. OBTENER PERFIL PROFESIONAL (EDICIÓN)
 export const getUserProfile = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -339,7 +331,6 @@ export const getUserProfile = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 3. GUARDAR/ACTUALIZAR PERFIL (UPSERT)
 export const updateUserProfile = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -374,7 +365,6 @@ export const updateUserProfile = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 4. PERFIL PÚBLICO (VISTA CLIENTE — ZERO-PII / INCLUYE avatarUrl Y currency, SIN DATOS PRIVADOS)
 export const getPublicProfile = async (req: Request, res: Response) => {
   try {
     const { userId } = req.params;
@@ -430,313 +420,16 @@ export const getPublicProfile = async (req: Request, res: Response) => {
   }
 };
 
-// --- SISTEMA BANCARIO LEGACY (COMPATIBILIDAD BRIEF #018 / #040) ---
-
-export const getBankingDetails = async (req: AuthRequest, res: Response) => {
-  try {
-    const store = await prisma.store.findFirst({
-      where: { ownerId: req.userId },
-      select: { cbu: true, cvu: true, alias: true },
-    });
-    res.json(store || { cbu: null, cvu: null, alias: null });
-  } catch (error) {
-    console.error('Error fetching banking details:', error);
-    res.status(500).json({ error: 'Error al cargar datos bancarios.' });
-  }
-};
-
-export const updateBankingDetails = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    let { cbu, cvu, alias } = req.body;
-
-    if (!userId) return res.status(401).json({ error: 'No autorizado' });
-
-    if (cbu) cbu = String(cbu).replace(/\D/g, '');
-    if (cvu) cvu = String(cvu).replace(/\D/g, '');
-
-    if (cbu && !EXACT_22_DIGITS.test(cbu)) {
-      return res.status(400).json({ error: 'El CBU debe tener exactamente 22 dígitos numéricos.' });
-    }
-    if (cvu && !EXACT_22_DIGITS.test(cvu)) {
-      return res.status(400).json({ error: 'El CVU debe tener exactamente 22 dígitos numéricos.' });
-    }
-
-    let store = await prisma.store.findFirst({ where: { ownerId: userId } });
-
-    if (!store) {
-      store = await prisma.store.create({
-        data: {
-          name: 'Mi Tienda',
-          ownerId: userId,
-          type: 'PRODUCT_STORE',
-          cbu: cbu || null,
-          cvu: cvu || null,
-          alias: alias || null,
-        },
-      });
-    } else {
-      store = await prisma.store.update({
-        where: { id: store.id },
-        data: {
-          cbu: cbu || null,
-          cvu: cvu || null,
-          alias: alias || null,
-        },
-      });
-    }
-
-    res.json({
-      message: 'Datos bancarios validados y actualizados correctamente',
-      banking: { cbu: store.cbu, cvu: store.cvu, alias: store.alias },
-    });
-  } catch (error) {
-    console.error('Error actualizando datos bancarios:', error);
-    res.status(500).json({ error: 'Error interno del servidor al actualizar datos bancarios.' });
-  }
-};
-
-// --- BRIEF #061B (TASK 61B.3): BILLETERA DE CUENTAS BANCARIAS GUARDADAS ---
-
-export const getMyBankAccounts = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
-
-    const accounts = await prisma.bankAccount.findMany({
-      where: { userId },
-      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
-    });
-
-    return res.json(accounts);
-  } catch (error) {
-    console.error('Error al obtener cuentas bancarias:', error);
-    return res.status(500).json({ error: 'Error interno al cargar tus cuentas de cobro.' });
-  }
-};
-
-export const createBankAccount = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
-
-    const { label, bankOrWallet, cbuOrCvu, alias, holderName, cuitOrDni, isDefault } = req.body;
-
-    if (!label || !String(label).trim()) {
-      return res
-        .status(400)
-        .json({ error: 'Ingresá un nombre identificador para la cuenta (ej. Mercado Pago Principal).' });
-    }
-
-    if (!holderName || !String(holderName).trim()) {
-      return res.status(400).json({ error: 'El nombre del titular de la cuenta es obligatorio.' });
-    }
-
-    const cleanCbuOrCvu = cbuOrCvu ? String(cbuOrCvu).replace(/\D/g, '') : '';
-    const cleanAlias = alias ? String(alias).trim() : '';
-
-    if (!cleanCbuOrCvu && !cleanAlias) {
-      return res
-        .status(400)
-        .json({ error: 'Debés ingresar un CBU/CVU de 22 dígitos o un Alias válido.' });
-    }
-
-    if (cleanCbuOrCvu && !EXACT_22_DIGITS.test(cleanCbuOrCvu)) {
-      return res
-        .status(400)
-        .json({ error: 'El CBU/CVU debe contener exactamente 22 dígitos numéricos.' });
-    }
-
-    if (cleanAlias && !ALIAS_REGEX.test(cleanAlias)) {
-      return res.status(400).json({
-        error: 'El Alias debe tener entre 6 y 20 caracteres alfanuméricos, puntos o guiones.',
-      });
-    }
-
-    const cleanCuitOrDni = cuitOrDni ? String(cuitOrDni).replace(/\D/g, '') : null;
-
-    const existingCount = await prisma.bankAccount.count({ where: { userId } });
-    const shouldBeDefault = Boolean(isDefault) || existingCount === 0;
-
-    const created = await prisma.$transaction(async (tx) => {
-      if (shouldBeDefault) {
-        await tx.bankAccount.updateMany({
-          where: { userId, isDefault: true },
-          data: { isDefault: false },
-        });
-      }
-
-      return tx.bankAccount.create({
-        data: {
-          userId,
-          label: String(label).trim(),
-          bankOrWallet: bankOrWallet ? String(bankOrWallet).trim() : null,
-          cbuOrCvu: cleanCbuOrCvu || null,
-          alias: cleanAlias || null,
-          holderName: String(holderName).trim(),
-          cuitOrDni: cleanCuitOrDni || null,
-          isDefault: shouldBeDefault,
-        },
-      });
-    });
-
-    return res.status(201).json(created);
-  } catch (error) {
-    console.error('Error al crear cuenta bancaria:', error);
-    return res.status(500).json({ error: 'Error interno al guardar la cuenta de cobro.' });
-  }
-};
-
-export const deleteBankAccount = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    const { id } = req.params;
-    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
-
-    const existing = await prisma.bankAccount.findFirst({
-      where: { id, userId },
-    });
-
-    if (!existing) {
-      return res.status(404).json({ error: 'Cuenta bancaria no encontrada.' });
-    }
-
-    await prisma.$transaction(async (tx) => {
-      await tx.bankAccount.delete({ where: { id: existing.id } });
-
-      if (existing.isDefault) {
-        const nextAccount = await tx.bankAccount.findFirst({
-          where: { userId },
-          orderBy: { createdAt: 'desc' },
-        });
-        if (nextAccount) {
-          await tx.bankAccount.update({
-            where: { id: nextAccount.id },
-            data: { isDefault: true },
-          });
-        }
-      }
-    });
-
-    return res.json({ message: 'Cuenta de cobro eliminada correctamente.' });
-  } catch (error) {
-    console.error('Error al eliminar cuenta bancaria:', error);
-    return res.status(500).json({ error: 'Error interno al eliminar la cuenta de cobro.' });
-  }
-};
-
-// 7. OBTENER MIS PEDIDOS (MERCADO INVERSO) PARA EL DASHBOARD
 export const getMyNeeds = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
     const needs = await prisma.needListing.findMany({
-      where: { userId: userId },
+      where: { userId },
       orderBy: { createdAt: 'desc' },
     });
     res.json(needs);
   } catch (error) {
     console.error('Error fetching my needs:', error);
     res.status(500).json({ error: 'Error al cargar pedidos del Mercado Inverso.' });
-  }
-};
-
-// 8. GESTIÓN DE DOMICILIOS DEL COMPRADOR (FLUJO CHECKOUT MERCADO LIBRE - BRIEF #060)
-export const getMyAddresses = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
-
-    const addresses = await prisma.address.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        street: true,
-        number: true,
-        zipCode: true,
-        city: true,
-        province: true,
-        reference: true,
-        latitude: true,
-        longitude: true,
-        createdAt: true,
-      },
-    });
-
-    res.json(addresses);
-  } catch (error) {
-    console.error('Error al obtener domicilios:', error);
-    res.status(500).json({ error: 'Error interno al cargar tus domicilios.' });
-  }
-};
-
-export const createMyAddress = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
-
-    const { street, number, zipCode, city, province, reference, latitude, longitude } = req.body;
-
-    if (!street || !String(street).trim()) {
-      return res.status(400).json({ error: 'La calle o barrio es obligatorio.' });
-    }
-
-    const lat = Number(latitude);
-    const lng = Number(longitude);
-
-    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat === 0 || lng === 0) {
-      return res.status(400).json({
-        error: 'Se requieren coordenadas GPS válidas para cotizar el envío con Neo Mandados.',
-      });
-    }
-
-    const address = await prisma.address.create({
-      data: {
-        userId,
-        street: String(street).trim(),
-        number: number ? String(number).trim() : null,
-        zipCode: zipCode ? String(zipCode).trim() : null,
-        city: city && String(city).trim() ? String(city).trim() : 'Posadas',
-        province: province && String(province).trim() ? String(province).trim() : 'Misiones',
-        reference: reference ? String(reference).trim() : null,
-        latitude: lat,
-        longitude: lng,
-      },
-      select: {
-        id: true,
-        street: true,
-        number: true,
-        zipCode: true,
-        city: true,
-        province: true,
-        reference: true,
-        latitude: true,
-        longitude: true,
-        createdAt: true,
-      },
-    });
-
-    res.status(201).json(address);
-  } catch (error) {
-    console.error('Error al guardar domicilio:', error);
-    res.status(500).json({ error: 'Error interno al guardar el domicilio.' });
-  }
-};
-
-export const deleteMyAddress = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    const { id } = req.params;
-
-    const address = await prisma.address.findFirst({ where: { id, userId } });
-    if (!address) return res.status(404).json({ error: 'Domicilio no encontrado.' });
-
-    await prisma.address.delete({ where: { id } });
-    res.json({ message: 'Domicilio eliminado.' });
-  } catch (error) {
-    console.error('Error al eliminar domicilio:', error);
-    res
-      .status(400)
-      .json({ error: 'No se puede eliminar un domicilio asociado a envíos existentes.' });
   }
 };

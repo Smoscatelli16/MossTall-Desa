@@ -5,11 +5,13 @@ import {
   getAdminOverview,
   getKycQueue,
   reviewStoreKyc,
+} from '../controllers/admin/adminKycController';
+import {
   getEscrowOperations,
   executeAdminEscrowAction,
   confirmAssistedShipmentDelivery,
-  getIntelligenceDashboard,
-} from '../controllers/adminController';
+} from '../controllers/admin/adminEscrowController';
+import { getIntelligenceDashboard } from '../controllers/admin/adminIntelligenceController';
 
 const router = Router();
 

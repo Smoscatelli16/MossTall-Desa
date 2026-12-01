@@ -1,10 +1,10 @@
-// src/controllers/authController.ts
+// src/controllers/auth/authController.ts
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import crypto from 'crypto';
-import prisma from '../lib/prisma';
-import { AuthRequest } from '../middlewares/authMiddleware';
+import prisma from '../../lib/prisma';
+import { AuthRequest } from '../../middlewares/authMiddleware';
 
 const JWT_SECRET = process.env.JWT_SECRET || 'secret-fallback';
 const ACCESS_TOKEN_TTL = '30m';
@@ -464,7 +464,6 @@ export const googleOAuthSync = async (req: Request, res: Response) => {
     } else {
       const updates: { isEmailVerified?: boolean; avatarUrl?: string } = {};
       if (!user.isEmailVerified) updates.isEmailVerified = true;
-      // Solo heredamos foto de Gmail si el usuario aún no tiene avatar personalizado
       if (!user.avatarUrl && googleAvatar) updates.avatarUrl = googleAvatar;
 
       if (Object.keys(updates).length > 0) {

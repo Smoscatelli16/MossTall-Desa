@@ -1,11 +1,11 @@
-// src/controllers/webhookController.ts
+// src/controllers/commerce/webhookController.ts
 import { Request, Response } from 'express';
 import crypto from 'crypto';
 import { MercadoPagoConfig, Payment } from 'mercadopago';
 import { Resend } from 'resend';
-import prisma from '../lib/prisma';
-import { decryptSecret } from '../utils/tokenCrypto';
-import { createOrder } from '../services/neoMandadosService';
+import prisma from '../../lib/prisma';
+import { decryptSecret } from '../../utils/tokenCrypto';
+import { createOrder } from '../../services/neoMandadosService';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || '';
@@ -13,7 +13,7 @@ const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
 const verifyMercadoPagoSignature = (req: Request, dataId: string): boolean => {
-  if (!WEBHOOK_SECRET) return true; // Si no está configurado aún en entorno dev, no bloquea
+  if (!WEBHOOK_SECRET) return true;
   const xSignature = req.headers['x-signature'] as string | undefined;
   const xRequestId = req.headers['x-request-id'] as string | undefined;
 
@@ -40,7 +40,6 @@ const verifyMercadoPagoSignature = (req: Request, dataId: string): boolean => {
   }
 };
 
-// POST /api/webhooks/mercadopago
 export const handleMercadoPagoWebhook = async (req: Request, res: Response): Promise<void> => {
   try {
     const body = Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString('utf8')) : req.body;
@@ -58,7 +57,6 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       return;
     }
 
-    // Buscar si ya tenemos una transacción vinculada o consultar con token de plataforma/vendedor
     let paymentInfo: any = null;
 
     if (MP_ACCESS_TOKEN) {
@@ -66,7 +64,7 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
         const platformClient = new MercadoPagoConfig({ accessToken: MP_ACCESS_TOKEN });
         paymentInfo = await new Payment(platformClient).get({ id: dataId });
       } catch {
-        // Si el pago pertenece a un collector OAuth de vendedor, buscamos por mercadoPagoId o external_reference
+        // Fallback a token OAuth del vendedor
       }
     }
 
@@ -106,7 +104,6 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       return;
     }
 
-    // Idempotencia estricta: si ya está acreditada o avanzada, no repetir transición ni despacho
     if (
       existingTx.state === 'PAID_HELD' ||
       existingTx.state === 'DELIVERY_CONFIRMED' ||
@@ -138,7 +135,6 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       });
     });
 
-    // Si tiene envío pendiente sin tracking, disparar Neo Mandados de forma segura
     if (
       existingTx.shipment &&
       !existingTx.shipment.trackingNumber &&

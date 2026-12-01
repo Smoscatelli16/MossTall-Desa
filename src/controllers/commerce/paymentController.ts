@@ -1,12 +1,12 @@
-// src/controllers/paymentController.ts
+// src/controllers/commerce/paymentController.ts
 import { Response } from 'express';
 import { MercadoPagoConfig, Payment } from 'mercadopago';
 import { Prisma } from '@prisma/client';
-import prisma from '../lib/prisma';
-import { AuthRequest } from '../middlewares/authMiddleware';
-import { calculateCheckoutAmounts, round2 } from '../utils/checkoutCalculator';
-import { decryptSecret } from '../utils/tokenCrypto';
-import { createOrder } from '../services/neoMandadosService';
+import prisma from '../../lib/prisma';
+import { AuthRequest } from '../../middlewares/authMiddleware';
+import { calculateCheckoutAmounts, round2 } from '../../utils/checkoutCalculator';
+import { decryptSecret } from '../../utils/tokenCrypto';
+import { createOrder } from '../../services/neoMandadosService';
 
 const BASE_FEE = 1500;
 const PER_KM_RATE = 350;
@@ -34,7 +34,6 @@ const calculateHaversineShipping = (
   return { distanceKm, shippingCost };
 };
 
-// POST /api/payments/mp/quote — Desglose oficial compartido entre frontend y backend
 export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const {
@@ -88,7 +87,6 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
   }
 };
 
-// POST /api/payments/mp/process-brick
 export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): Promise<void> => {
   const buyerId = req.userId;
   if (!buyerId) {
@@ -160,7 +158,6 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    // Calcular envío Neo Mandados si corresponde
     let shippingCost = 0;
     let distanceKm: number | null = null;
     let destinationAddressId: string | null = null;
@@ -211,7 +208,6 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       select: { email: true, dni: true },
     });
 
-    // 1. Crear transacción atómica en PENDING y reservar stock
     const createdTx = await prisma.$transaction(async (tx) => {
       const newTx = await tx.transaction.create({
         data: {
@@ -267,7 +263,6 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
 
     reservedStock = product.type === 'PRODUCTO';
 
-    // 2. Ejecutar cobro Split en Mercado Pago usando el access_token descifrado del vendedor
     const sellerAccessToken = decryptSecret(product.store.mpAccessToken);
     const sellerMpClient = new MercadoPagoConfig({
       accessToken: sellerAccessToken,
@@ -307,7 +302,6 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
     const mpStatus = String(mpResult.status || '').toLowerCase();
     const mpPaymentId = mpResult.id ? String(mpResult.id) : null;
 
-    // 3. Si MP aprobó al instante, acreditar PAID_HELD atómicamente y despachar envío si aplica
     if (mpStatus === 'approved' && mpPaymentId) {
       const updatedTx = await prisma.$transaction(async (tx) => {
         const current = await tx.transaction.findUnique({ where: { id: createdTx.id } });
@@ -329,7 +323,6 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
         });
       });
 
-      // Disparo no bloqueante a Neo Mandados si corresponde envío
       if (deliveryType === 'DELIVERY') {
         const shipment = await prisma.shipment.findUnique({
           where: { transactionId: createdTx.id },
@@ -374,7 +367,6 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    // Si quedó pendiente (in_process / pending_review)
     if (mpStatus === 'in_process' || mpStatus === 'pending') {
       if (mpPaymentId) {
         await prisma.transaction.update({
@@ -393,7 +385,6 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    // Si fue rechazado por MP, revertir stock y marcar REFUNDED/cancelado
     await prisma.$transaction(async (tx) => {
       await tx.transaction.update({
         where: { id: createdTx.id },

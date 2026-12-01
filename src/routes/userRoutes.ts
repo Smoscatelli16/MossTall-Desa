@@ -8,16 +8,20 @@ import {
   getUserProfile,
   updateUserProfile,
   getPublicProfile,
+  getMyNeeds,
+} from '../controllers/users/userProfileController';
+import {
   getBankingDetails,
   updateBankingDetails,
   getMyBankAccounts,
   createBankAccount,
   deleteBankAccount,
-  getMyNeeds,
+} from '../controllers/users/bankAccountController';
+import {
   getMyAddresses,
   createMyAddress,
   deleteMyAddress,
-} from '../controllers/userController';
+} from '../controllers/users/addressController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();

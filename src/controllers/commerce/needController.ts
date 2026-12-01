@@ -1,15 +1,13 @@
-// src/controllers/needController.ts
+// src/controllers/commerce/needController.ts
 import { Request, Response } from 'express';
-import prisma from '../lib/prisma';
-import { AuthRequest } from '../middlewares/authMiddleware';
+import prisma from '../../lib/prisma';
+import { AuthRequest } from '../../middlewares/authMiddleware';
 import { Resend } from 'resend';
-import { triggerNeedNlpAnalysis } from '../services/needNlpService';
+import { triggerNeedNlpAnalysis } from '../../services/needNlpService';
 
-// Inicializamos Resend para las notificaciones del Matchmaking
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
-// Crear una nueva solicitud de necesidad
 export const createNeed = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { title, description, estimatedBudget, categoryId } = req.body;
@@ -44,7 +42,6 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
       },
     });
 
-    // --- NLP ASÍNCRONO EN SEGUNDO PLANO (BRIEF #058 - TASK 58.2) ---
     triggerNeedNlpAnalysis({
       needId: newNeed.id,
       userId,
@@ -53,7 +50,6 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
       categoryId: categoryId || null,
     });
 
-    // --- ALGORITMO DE MATCHMAKING (TASK 8.2) OPTIMIZADO ---
     try {
       if (resend) {
         const potentialStores = await prisma.store.findMany({
@@ -101,7 +97,6 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
   }
 };
 
-// Obtener todas las necesidades abiertas (sin exponer etiquetas internas de NLP)
 export const getOpenNeeds = async (req: Request, res: Response): Promise<void> => {
   try {
     const needs = await prisma.needListing.findMany({
@@ -133,7 +128,6 @@ export const getOpenNeeds = async (req: Request, res: Response): Promise<void> =
   }
 };
 
-// BRIEF #039: Puente Atómico Financiero (Mercado Inverso -> Fideicomiso)
 export const acceptNeedOffer = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const buyerId = req.userId;
@@ -147,7 +141,8 @@ export const acceptNeedOffer = async (req: AuthRequest, res: Response): Promise<
     const result = await prisma.$transaction(async (tx) => {
       const need = await tx.needListing.findUnique({ where: { id: needId } });
       if (!need) throw new Error('Necesidad no encontrada en el sistema.');
-      if (need.userId !== buyerId) throw new Error('Solo el creador del pedido puede aceptar una oferta.');
+      if (need.userId !== buyerId)
+        throw new Error('Solo el creador del pedido puede aceptar una oferta.');
       if (need.status !== 'OPEN') throw new Error('Esta solicitud ya fue cerrada o completada.');
 
       await tx.needListing.update({

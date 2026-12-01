@@ -1,7 +1,7 @@
-// src/controllers/storeController.ts
+// src/controllers/stores/storeController.ts
 import { Request, Response } from 'express';
-import prisma from '../lib/prisma';
-import { AuthRequest } from '../middlewares/authMiddleware';
+import prisma from '../../lib/prisma';
+import { AuthRequest } from '../../middlewares/authMiddleware';
 
 const EXACT_22_DIGITS = /^\d{22}$/;
 const ALIAS_REGEX = /^[a-zA-Z0-9.-]{6,20}$/;
@@ -19,7 +19,6 @@ const cleanHttpUrl = (raw: unknown): string | null => {
   return /^https?:\/\/.+/i.test(trimmed) ? trimmed : null;
 };
 
-// Sanitización estricta para endpoints PÚBLICOS (Brief #061B + #062A: nunca expone CBU/CVU, tokens MP ni evidencias KYC)
 const sanitizeStorePublic = <T extends Record<string, any>>(store: T) => {
   const {
     mpAccessToken,
@@ -42,7 +41,6 @@ const sanitizeStorePublic = <T extends Record<string, any>>(store: T) => {
   };
 };
 
-// Sanitización para el PROPIETARIO autenticado (oculta tokens cifrados MP, incluye estado de evidencias KYC)
 const sanitizeStoreOwner = <T extends Record<string, any>>(store: T) => {
   const { mpAccessToken, mpRefreshToken, ...safeStore } = store;
   return {
@@ -64,7 +62,6 @@ const splitCbuOrCvu = (raw?: string | null): { cbu: string | null; cvu: string |
   return { cbu: digits, cvu: null };
 };
 
-// 1. OBTENER TIENDAS PÚBLICAS
 export const getStores = async (req: Request, res: Response) => {
   try {
     const stores = await prisma.store.findMany({
@@ -78,7 +75,6 @@ export const getStores = async (req: Request, res: Response) => {
   }
 };
 
-// 2. OBTENER MIS TIENDAS (PROTEGIDO)
 export const getMyStores = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -93,7 +89,6 @@ export const getMyStores = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 3. OBTENER UNA TIENDA POR ID (PÚBLICO)
 export const getStoreById = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -128,7 +123,6 @@ export const getStoreById = async (req: Request, res: Response) => {
   }
 };
 
-// 4. CREAR TIENDA CON MURO KYC (DNI + SELFIE + REVISIÓN MANUAL ADMIN), LOGO 1:1 Y BILLETERA (BRIEF #062A)
 export const createStore = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -164,7 +158,6 @@ export const createStore = async (req: AuthRequest, res: Response) => {
     let finalCvu: string | null = cvu ? String(cvu).replace(/\D/g, '') : null;
     let finalAlias: string | null = alias ? String(alias).trim() : null;
 
-    // Si seleccionó una cuenta de su billetera guardada, validamos propiedad estricta (IDOR)
     if (bankAccountId) {
       const savedAccount = await prisma.bankAccount.findFirst({
         where: { id: String(bankAccountId), userId },
@@ -208,25 +201,27 @@ export const createStore = async (req: AuthRequest, res: Response) => {
     const validBackUrl = cleanHttpUrl(kycDniBackUrl);
     const validSelfieUrl = cleanHttpUrl(kycSelfieUrl);
 
-    // TASK 62A.4: Verificamos si el titular ya tiene una tienda previa verificada con documentación KYC
-    const priorVerifiedKyc = await prisma.store.findFirst({
+    const priorKycSubmission = await prisma.store.findFirst({
       where: {
         ownerId: userId,
-        isMerchantVerified: true,
         kycDniFrontUrl: { not: null },
         kycSelfieUrl: { not: null },
       },
+      orderBy: [{ isMerchantVerified: 'desc' }, { createdAt: 'desc' }],
       select: {
+        isMerchantVerified: true,
         kycDniFrontUrl: true,
         kycDniBackUrl: true,
         kycSelfieUrl: true,
+        kycFallbackReason: true,
+        kycSubmittedAt: true,
       },
     });
 
     const hasNewKycBundle = Boolean(validFrontUrl && validSelfieUrl);
     const hasIdentityNumber = Boolean(user.dni || cleanDni);
 
-    if (!priorVerifiedKyc && (!hasNewKycBundle || !hasIdentityNumber)) {
+    if (!priorKycSubmission && (!hasNewKycBundle || !hasIdentityNumber)) {
       return res.status(403).json({
         error: 'KYC_REQUIRED',
         message:
@@ -252,18 +247,20 @@ export const createStore = async (req: AuthRequest, res: Response) => {
 
     const cleanedLogoUrl = cleanHttpUrl(logoUrl);
 
-    // Si el OCR/validación automática aprobó (o ya tiene KYC verificado previo), se marca verificada;
-    // caso contrario (fallback de cámara/luz/OCR), entra a la cola manual de /admin (isMerchantVerified: false).
-    const shouldAutoVerify = priorVerifiedKyc ? true : kycOcrPassed === true;
-    const finalFrontUrl = validFrontUrl || priorVerifiedKyc?.kycDniFrontUrl || null;
-    const finalBackUrl = validBackUrl || priorVerifiedKyc?.kycDniBackUrl || null;
-    const finalSelfieUrl = validSelfieUrl || priorVerifiedKyc?.kycSelfieUrl || null;
-    const finalFallbackReason =
-      !shouldAutoVerify && typeof kycFallbackReason === 'string' && kycFallbackReason.trim()
+    const shouldAutoVerify = priorKycSubmission
+      ? priorKycSubmission.isMerchantVerified
+      : kycOcrPassed === true;
+    const finalFrontUrl = validFrontUrl || priorKycSubmission?.kycDniFrontUrl || null;
+    const finalBackUrl = validBackUrl || priorKycSubmission?.kycDniBackUrl || null;
+    const finalSelfieUrl = validSelfieUrl || priorKycSubmission?.kycSelfieUrl || null;
+    const finalFallbackReason = !shouldAutoVerify
+      ? typeof kycFallbackReason === 'string' && kycFallbackReason.trim()
         ? kycFallbackReason.trim().slice(0, 240)
-        : !shouldAutoVerify
-          ? 'Revisión manual solicitada desde carga KYC.'
-          : null;
+        : priorKycSubmission?.kycFallbackReason || 'Revisión manual solicitada desde carga KYC.'
+      : null;
+    const finalSubmittedAt = hasNewKycBundle
+      ? new Date()
+      : priorKycSubmission?.kycSubmittedAt || null;
 
     const result = await prisma.$transaction(async (tx) => {
       if (!user.dni && cleanDni) {
@@ -310,7 +307,7 @@ export const createStore = async (req: AuthRequest, res: Response) => {
           kycDniBackUrl: finalBackUrl,
           kycSelfieUrl: finalSelfieUrl,
           kycFallbackReason: finalFallbackReason,
-          kycSubmittedAt: hasNewKycBundle ? new Date() : null,
+          kycSubmittedAt: finalSubmittedAt,
         },
       });
 
@@ -332,7 +329,6 @@ export const createStore = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 5. ACTUALIZAR TIENDA (PROTEGIDO — SOPORTA LOGO 1:1 Y SELECTOR DE CUENTA GUARDADA)
 export const updateStore = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;

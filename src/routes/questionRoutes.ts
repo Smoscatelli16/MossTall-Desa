@@ -1,11 +1,12 @@
+// src/routes/questionRoutes.ts
 import { Router } from 'express';
-import { 
-  createQuestion, 
-  answerQuestion, 
-  deleteQuestion, 
-  deleteAnswer, 
-  markQuestionAsRead 
-} from '../controllers/questionController';
+import {
+  createQuestion,
+  answerQuestion,
+  deleteQuestion,
+  deleteAnswer,
+  markQuestionAsRead,
+} from '../controllers/stores/questionController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();

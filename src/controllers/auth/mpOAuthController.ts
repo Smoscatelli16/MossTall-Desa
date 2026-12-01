@@ -1,10 +1,10 @@
-// src/controllers/mpOAuthController.ts
+// src/controllers/auth/mpOAuthController.ts
 import { Request, Response } from 'express';
 import axios from 'axios';
 import jwt from 'jsonwebtoken';
-import prisma from '../lib/prisma';
-import { AuthRequest } from '../middlewares/authMiddleware';
-import { encryptSecret } from '../utils/tokenCrypto';
+import prisma from '../../lib/prisma';
+import { AuthRequest } from '../../middlewares/authMiddleware';
+import { encryptSecret } from '../../utils/tokenCrypto';
 
 const MP_CLIENT_ID = process.env.MP_CLIENT_ID || '';
 const MP_CLIENT_SECRET = process.env.MP_CLIENT_SECRET || '';
@@ -14,7 +14,6 @@ const MP_REDIRECT_URI =
 const FRONTEND_URL = process.env.FRONTEND_URL || 'https://mosstall-frontend.vercel.app';
 const JWT_SECRET = process.env.JWT_SECRET || 'mosstall-oauth-state-secret';
 
-// GET /api/mercadopago/oauth/url?storeId=...
 export const getMercadoPagoOAuthUrl = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const userId = req.userId;
@@ -63,7 +62,6 @@ export const getMercadoPagoOAuthUrl = async (req: AuthRequest, res: Response): P
   }
 };
 
-// GET /api/mercadopago/oauth/callback?code=...&state=...
 export const handleMercadoPagoOAuthCallback = async (
   req: Request,
   res: Response
