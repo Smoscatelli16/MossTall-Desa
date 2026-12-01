@@ -17,6 +17,7 @@ const router = Router();
 
 // --- RUTAS PÚBLICAS ---
 router.get('/categories', getCategories);
+router.get('/categories/tree', getCategories);
 router.get('/products', getPublicProducts);
 router.get('/products/:id', getProductDetail);
 

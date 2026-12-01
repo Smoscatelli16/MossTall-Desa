@@ -3,6 +3,7 @@ import express, { Express, Request, Response } from 'express';
 import dotenv from 'dotenv';
 import cors from 'cors';
 import prisma from './lib/prisma';
+import { ensureMasterCategories } from './services/categorySeedService';
 
 // --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057 y #058) ---
 import { startEscrowDaemon } from './services/escrowDaemon';
@@ -79,6 +80,9 @@ const startServer = async () => {
   try {
     await prisma.$connect();
     console.log('🗄️  [Prisma]: Conectado a PostgreSQL.');
+
+    // Sincronización idempotente de taxonomía multinivel (Brief #062C)
+    await ensureMasterCategories(prisma);
 
     // INICIAMOS LOS DAEMONS EN SEGUNDO PLANO (VENTANA NOCTURNA AISLADA)
     startEscrowDaemon();

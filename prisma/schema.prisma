@@ -123,18 +123,24 @@ enum NeedSentimentLabel {
 
 // --- MODELOS DE DATOS ---
 
-// 1. Modelo de CATEGORÍAS
+// 1. Modelo de CATEGORÍAS JERÁRQUICAS MULTINIVEL (BRIEF #062C - Task 62C.1)
 model Category {
-  id        String     @id @default(uuid())
+  id        String      @id @default(uuid())
   name      String
-  slug      String     @unique
+  slug      String      @unique
+  level     Int         @default(1) // 1 = Principal, 2 = Subcategoría, 3 = Tipo Específico
+  storeType ListingType @default(PRODUCTO)
   parentId  String?
-  parent    Category?  @relation("SubCategories", fields: [parentId], references: [id])
-  children  Category[] @relation("SubCategories")
+  parent    Category?   @relation("SubCategories", fields: [parentId], references: [id])
+  children  Category[]  @relation("SubCategories")
   products  Product[]
 
-  createdAt DateTime   @default(now())
-  updatedAt DateTime   @updatedAt
+  createdAt DateTime    @default(now())
+  updatedAt DateTime    @updatedAt
+
+  @@index([parentId])
+  @@index([storeType])
+  @@index([level])
 }
 
 // 2. Modelo de USUARIO (Cuenta Paraguas)
@@ -354,6 +360,7 @@ model Product {
   questions         Question[]
 
   @@index([storeId])
+  @@index([categoryId])
   @@index([status])
   @@index([currency])
 }

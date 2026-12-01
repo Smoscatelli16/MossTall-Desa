@@ -1,6 +1,6 @@
 // src/controllers/stores/productController.ts
 import { Request, Response } from 'express';
-import { Prisma } from '@prisma/client';
+import { ListingType, Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 
@@ -25,14 +25,70 @@ const normalizeImagesArray = (rawImages: unknown): string[] => {
     .filter((url) => url.length > 0);
 };
 
-// --- CATEGORÍAS ---
+// Resuelve todos los IDs descendientes (hijos y nietos) de una categoría por ID o slug
+const resolveCategoryBranchIds = async (categoryIdentifier: string): Promise<string[]> => {
+  const allCategories = await prisma.category.findMany({
+    select: { id: true, slug: true, parentId: true },
+  });
+
+  const target = allCategories.find(
+    (c) => c.id === categoryIdentifier || c.slug === categoryIdentifier
+  );
+  if (!target) return [categoryIdentifier];
+
+  const childrenByParent = new Map<string, string[]>();
+  for (const cat of allCategories) {
+    if (!cat.parentId) continue;
+    const list = childrenByParent.get(cat.parentId) || [];
+    list.push(cat.id);
+    childrenByParent.set(cat.parentId, list);
+  }
+
+  const collected = new Set<string>([target.id]);
+  const queue = [target.id];
+
+  while (queue.length > 0) {
+    const currentId = queue.shift()!;
+    const children = childrenByParent.get(currentId) || [];
+    for (const childId of children) {
+      if (!collected.has(childId)) {
+        collected.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+
+  return Array.from(collected);
+};
+
+// --- CATEGORÍAS JERÁRQUICAS MULTINIVEL (GET /api/categories y GET /api/categories/tree) ---
 export const getCategories = async (req: Request, res: Response) => {
   try {
+    const rawStoreType = String(req.query.storeType || '').trim().toUpperCase();
+    const validStoreTypes: ListingType[] = ['PRODUCTO', 'SERVICIO', 'INFOPRODUCTO'];
+    const storeTypeFilter = validStoreTypes.includes(rawStoreType as ListingType)
+      ? (rawStoreType as ListingType)
+      : undefined;
+
     const categories = await prisma.category.findMany({
-      where: { parentId: null },
-      include: { children: true },
+      where: {
+        parentId: null,
+        ...(storeTypeFilter ? { storeType: storeTypeFilter } : {}),
+      },
+      include: {
+        children: {
+          orderBy: { name: 'asc' },
+          include: {
+            children: {
+              orderBy: { name: 'asc' },
+            },
+          },
+        },
+      },
       orderBy: { name: 'asc' },
     });
+
+    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
     res.status(200).json(categories);
   } catch (error) {
     console.error('Error al obtener categorías:', error);
@@ -40,7 +96,7 @@ export const getCategories = async (req: Request, res: Response) => {
   }
 };
 
-// --- PRODUCTOS PÚBLICOS (BÚSQUEDA, FILTROS Y PAGINACIÓN) ---
+// --- PRODUCTOS PÚBLICOS (BÚSQUEDA DESCENDENTE POR RAMA, FILTROS Y PAGINACIÓN) ---
 export const getPublicProducts = async (req: Request, res: Response) => {
   try {
     const {
@@ -73,12 +129,16 @@ export const getPublicProducts = async (req: Request, res: Response) => {
             { description: { contains: term, mode: 'insensitive' } },
             { brand: { contains: term, mode: 'insensitive' } },
             { model: { contains: term, mode: 'insensitive' } },
+            { category: { name: { contains: term, mode: 'insensitive' } } },
           ],
         }));
       }
     }
 
-    if (categoryId && categoryId !== '') whereClause.categoryId = String(categoryId);
+    if (categoryId && String(categoryId).trim() !== '') {
+      const branchIds = await resolveCategoryBranchIds(String(categoryId).trim());
+      whereClause.categoryId = { in: branchIds };
+    }
 
     if (type) {
       const types = String(type).split(',');
@@ -134,7 +194,30 @@ export const getPublicProducts = async (req: Request, res: Response) => {
               ownerId: true,
             },
           },
-          category: { select: { name: true } },
+          category: {
+            select: {
+              id: true,
+              name: true,
+              slug: true,
+              level: true,
+              parent: {
+                select: {
+                  id: true,
+                  name: true,
+                  slug: true,
+                  level: true,
+                  parent: {
+                    select: {
+                      id: true,
+                      name: true,
+                      slug: true,
+                      level: true,
+                    },
+                  },
+                },
+              },
+            },
+          },
         },
       }),
       prisma.product.count({ where: whereClause }),
@@ -168,15 +251,64 @@ export const getProductDetail = async (req: Request, res: Response) => {
             name: true,
             logoUrl: true,
             type: true,
+            isMerchantVerified: true,
             ratingAverage: true,
             totalReviews: true,
             totalSales: true,
             mpCollectorId: true,
             mpAccessToken: true,
-            owner: { select: { id: true, name: true, avatarUrl: true } },
+            address: {
+              select: {
+                city: true,
+                province: true,
+              },
+            },
+            owner: {
+              select: {
+                id: true,
+                name: true,
+                avatarUrl: true,
+                ratingAverage: true,
+                totalReviews: true,
+                reviewsReceived: {
+                  take: 10,
+                  orderBy: { createdAt: 'desc' },
+                  select: {
+                    id: true,
+                    rating: true,
+                    comment: true,
+                    createdAt: true,
+                    reviewer: { select: { name: true, avatarUrl: true } },
+                  },
+                },
+              },
+            },
           },
         },
-        category: { select: { name: true } },
+        category: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            level: true,
+            parent: {
+              select: {
+                id: true,
+                name: true,
+                slug: true,
+                level: true,
+                parent: {
+                  select: {
+                    id: true,
+                    name: true,
+                    slug: true,
+                    level: true,
+                  },
+                },
+              },
+            },
+          },
+        },
         questions: {
           orderBy: { createdAt: 'desc' },
           include: {
@@ -188,12 +320,66 @@ export const getProductDetail = async (req: Request, res: Response) => {
 
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
 
+    const [productSalesCount, storeSalesCount] = await Promise.all([
+      prisma.transaction.count({
+        where: {
+          productId: product.id,
+          state: 'FUNDS_RELEASED',
+        },
+      }),
+      prisma.transaction.count({
+        where: {
+          sellerId: product.store.owner.id,
+          state: 'FUNDS_RELEASED',
+        },
+      }),
+    ]);
+
+    // Construimos la cadena ordenada de breadcrumbs de categoría (Nivel 1 -> Nivel 2 -> Nivel 3)
+    const categoryBreadcrumb: Array<{ id: string; name: string; slug: string; level: number }> = [];
+    if (product.category) {
+      if (product.category.parent?.parent) {
+        categoryBreadcrumb.push(product.category.parent.parent);
+      }
+      if (product.category.parent) {
+        categoryBreadcrumb.push({
+          id: product.category.parent.id,
+          name: product.category.parent.name,
+          slug: product.category.parent.slug,
+          level: product.category.parent.level,
+        });
+      }
+      categoryBreadcrumb.push({
+        id: product.category.id,
+        name: product.category.name,
+        slug: product.category.slug,
+        level: product.category.level,
+      });
+    }
+
     const { mpAccessToken, mpCollectorId, ...safeStore } = product.store;
+
+    const effectiveRatingAverage =
+      Number(product.store.ratingAverage) > 0
+        ? Number(product.store.ratingAverage)
+        : Number(product.store.owner.ratingAverage || 0);
+
+    const effectiveTotalReviews =
+      product.store.totalReviews > 0
+        ? product.store.totalReviews
+        : product.store.owner.totalReviews || 0;
+
+    const effectiveTotalSales = Math.max(product.store.totalSales || 0, storeSalesCount);
 
     res.status(200).json({
       ...product,
+      categoryBreadcrumb,
+      soldCount: productSalesCount,
       store: {
         ...safeStore,
+        ratingAverage: effectiveRatingAverage,
+        totalReviews: effectiveTotalReviews,
+        totalSales: effectiveTotalSales,
         isMpConnected: Boolean(mpCollectorId && mpAccessToken),
       },
     });

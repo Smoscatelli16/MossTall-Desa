@@ -242,70 +242,80 @@ export const getDashboard = async (req: AuthRequest, res: Response) => {
     const userId = req.userId;
     if (!userId) return res.status(401).json({ error: 'Usuario no identificado.' });
 
-    const retainedAggregation = await prisma.transaction.aggregate({
-      where: {
-        sellerId: userId,
-        state: { in: ['PAID_HELD', 'DISPUTED'] },
-      },
-      _sum: { sellerFinalAmount: true },
-    });
-    const retained = Number(retainedAggregation._sum.sellerFinalAmount || 0);
+    const [
+      metricsByState,
+      purchases,
+      sales,
+      pendingQuestions,
+      answersReceived,
+      pendingReviews,
+    ] = await Promise.all([
+      prisma.transaction.groupBy({
+        by: ['state'],
+        where: {
+          sellerId: userId,
+          state: { in: ['PAID_HELD', 'DISPUTED', 'FUNDS_RELEASED'] },
+        },
+        _sum: { sellerFinalAmount: true },
+      }),
+      prisma.transaction.findMany({
+        where: { buyerId: userId, deletedByBuyer: false },
+        take: 20,
+        include: {
+          product: { select: { title: true, price: true, images: true, id: true, type: true } },
+          seller: { select: { name: true, email: true } },
+          review: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.transaction.findMany({
+        where: { sellerId: userId, deletedBySeller: false },
+        take: 20,
+        include: {
+          product: { select: { title: true, price: true, images: true, id: true, type: true } },
+          buyer: { select: { name: true, email: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.question.findMany({
+        where: { product: { store: { ownerId: userId } }, answer: null },
+        take: 30,
+        include: {
+          product: { select: { title: true, id: true, images: true } },
+          asker: { select: { name: true } },
+        },
+        orderBy: { createdAt: 'asc' },
+      }),
+      prisma.question.findMany({
+        where: { askerId: userId, answer: { not: null }, isReadByAsker: false },
+        take: 30,
+        include: {
+          product: { select: { title: true, id: true, images: true } },
+          asker: { select: { name: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+      }),
+      prisma.transaction.findMany({
+        where: { buyerId: userId, state: 'FUNDS_RELEASED', review: null },
+        take: 15,
+        include: {
+          seller: { select: { id: true, name: true } },
+          product: { select: { title: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+      }),
+    ]);
 
-    const releasedAggregation = await prisma.transaction.aggregate({
-      where: {
-        sellerId: userId,
-        state: 'FUNDS_RELEASED',
-      },
-      _sum: { sellerFinalAmount: true },
-    });
-    const released = Number(releasedAggregation._sum.sellerFinalAmount || 0);
-
-    const purchases = await prisma.transaction.findMany({
-      where: { buyerId: userId, deletedByBuyer: false },
-      take: 20,
-      include: {
-        product: { select: { title: true, price: true, images: true, id: true, type: true } },
-        seller: { select: { name: true, email: true } },
-        review: true,
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    const sales = await prisma.transaction.findMany({
-      where: { sellerId: userId, deletedBySeller: false },
-      take: 20,
-      include: {
-        product: { select: { title: true, price: true, images: true, id: true, type: true } },
-        buyer: { select: { name: true, email: true } },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
-
-    const pendingQuestions = await prisma.question.findMany({
-      where: { product: { store: { ownerId: userId } }, answer: null },
-      include: {
-        product: { select: { title: true, id: true, images: true } },
-        asker: { select: { name: true } },
-      },
-      orderBy: { createdAt: 'asc' },
-    });
-
-    const answersReceived = await prisma.question.findMany({
-      where: { askerId: userId, answer: { not: null }, isReadByAsker: false },
-      include: {
-        product: { select: { title: true, id: true, images: true } },
-        asker: { select: { name: true } },
-      },
-      orderBy: { updatedAt: 'desc' },
-    });
-
-    const pendingReviews = await prisma.transaction.findMany({
-      where: { buyerId: userId, state: 'FUNDS_RELEASED', review: null },
-      include: {
-        seller: { select: { id: true, name: true } },
-        product: { select: { title: true } },
-      },
-    });
+    let retained = 0;
+    let released = 0;
+    for (const row of metricsByState) {
+      const amount = Number(row._sum.sellerFinalAmount || 0);
+      if (row.state === 'PAID_HELD' || row.state === 'DISPUTED') {
+        retained += amount;
+      } else if (row.state === 'FUNDS_RELEASED') {
+        released += amount;
+      }
+    }
 
     res.json({
       metrics: { retained, released },
@@ -380,6 +390,7 @@ export const getPublicProfile = async (req: Request, res: Response) => {
         createdAt: true,
         professionalProfile: true,
         reviewsReceived: {
+          take: 25,
           include: { reviewer: { select: { name: true, avatarUrl: true } } },
           orderBy: { createdAt: 'desc' },
         },
@@ -397,6 +408,7 @@ export const getPublicProfile = async (req: Request, res: Response) => {
             createdAt: true,
             products: {
               where: { status: 'DISPONIBLE' },
+              take: 40,
               select: {
                 id: true,
                 title: true,
@@ -425,6 +437,7 @@ export const getMyNeeds = async (req: AuthRequest, res: Response) => {
     const userId = req.userId;
     const needs = await prisma.needListing.findMany({
       where: { userId },
+      take: 50,
       orderBy: { createdAt: 'desc' },
     });
     res.json(needs);
