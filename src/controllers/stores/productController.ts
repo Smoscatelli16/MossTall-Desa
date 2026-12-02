@@ -1,12 +1,14 @@
 // src/controllers/stores/productController.ts
 import { Request, Response } from 'express';
-import { ListingType, Prisma } from '@prisma/client';
+import { DeliveryMode, ListingType, Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { MASTER_CATEGORY_SLUGS } from '../../services/categorySeedService';
 
 const ALLOWED_CURRENCIES = ['ARS', 'USD'] as const;
 type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];
+
+const ALLOWED_DELIVERY_MODES: DeliveryMode[] = ['BOTH', 'DELIVERY_ONLY', 'PICKUP_ONLY'];
 
 const normalizeCurrency = (rawCurrency: unknown): ProductCurrency | null => {
   if (rawCurrency === undefined || rawCurrency === null || rawCurrency === '') {
@@ -17,6 +19,14 @@ const normalizeCurrency = (rawCurrency: unknown): ProductCurrency | null => {
     return upper;
   }
   return null;
+};
+
+const normalizeDeliveryMode = (rawMode: unknown): DeliveryMode | null => {
+  if (rawMode === undefined || rawMode === null || rawMode === '') {
+    return 'BOTH';
+  }
+  const upper = String(rawMode).trim().toUpperCase() as DeliveryMode;
+  return ALLOWED_DELIVERY_MODES.includes(upper) ? upper : null;
 };
 
 const normalizeImagesArray = (rawImages: unknown): string[] => {
@@ -273,6 +283,7 @@ export const getProductDetail = async (req: Request, res: Response) => {
               select: {
                 id: true,
                 name: true,
+                phone: true,
                 avatarUrl: true,
                 ratingAverage: true,
                 totalReviews: true,
@@ -363,6 +374,7 @@ export const getProductDetail = async (req: Request, res: Response) => {
     }
 
     const { mpAccessToken, mpCollectorId, ...safeStore } = product.store;
+    const { phone: ownerContactPhone, ...safeOwner } = product.store.owner;
 
     const effectiveRatingAverage =
       Number(product.store.ratingAverage) > 0
@@ -382,6 +394,8 @@ export const getProductDetail = async (req: Request, res: Response) => {
       soldCount: productSalesCount,
       store: {
         ...safeStore,
+        owner: safeOwner,
+        contactPhone: ownerContactPhone || null,
         ratingAverage: effectiveRatingAverage,
         totalReviews: effectiveTotalReviews,
         totalSales: effectiveTotalSales,
@@ -421,6 +435,7 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
       description,
       price,
       currency,
+      deliveryMode,
       images,
       categoryId,
       type,
@@ -445,6 +460,11 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
     const validCurrency = normalizeCurrency(currency);
     if (!validCurrency) {
       return res.status(400).json({ error: 'Moneda no válida. Seleccioná ARS o USD.' });
+    }
+
+    const validDeliveryMode = normalizeDeliveryMode(deliveryMode);
+    if (!validDeliveryMode) {
+      return res.status(400).json({ error: 'Modalidad de entrega no válida.' });
     }
 
     const store = await prisma.store.findUnique({
@@ -500,6 +520,7 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
         description: String(description).trim(),
         price: finalPrice,
         currency: validCurrency,
+        deliveryMode: type === 'PRODUCTO' ? validDeliveryMode : 'BOTH',
         images: orderedImages,
         storeId: storeId,
         categoryId,
@@ -566,6 +587,7 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
       description,
       price,
       currency,
+      deliveryMode,
       images,
       categoryId,
       condition,
@@ -610,6 +632,14 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ error: 'Moneda no válida. Seleccioná ARS o USD.' });
       }
       updateData.currency = validCurrency;
+    }
+
+    if (deliveryMode !== undefined) {
+      const validDeliveryMode = normalizeDeliveryMode(deliveryMode);
+      if (!validDeliveryMode) {
+        return res.status(400).json({ error: 'Modalidad de entrega no válida.' });
+      }
+      updateData.deliveryMode = validDeliveryMode;
     }
 
     if (images !== undefined) {

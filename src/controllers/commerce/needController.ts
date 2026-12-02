@@ -25,8 +25,8 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
 
     const newNeed = await prisma.needListing.create({
       data: {
-        title,
-        description,
+        title: String(title).trim(),
+        description: String(description).trim(),
         estimatedBudget: estimatedBudget ? Number(estimatedBudget) : null,
         userId,
       },
@@ -39,6 +39,17 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
         status: true,
         createdAt: true,
         updatedAt: true,
+        user: {
+          select: {
+            id: true,
+            name: true,
+            addresses: {
+              take: 1,
+              orderBy: { createdAt: 'desc' },
+              select: { city: true, province: true },
+            },
+          },
+        },
       },
     });
 
@@ -78,7 +89,7 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
                       <p style="margin-top: 10px; font-weight: bold;">💰 Presupuesto estimado: $${estimatedBudget || 'A convenir'}</p>
                     </div>
                     <p>Ingresá al Mercado Inverso para ver los detalles y enviarle tu propuesta antes que la competencia.</p>
-                    <a href="https://mosstall-desa-production.up.railway.app/mercado-inverso" style="display: inline-block; background-color: #1a237e; color: white; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: bold;">Hacer una oferta</a>
+                    <a href="https://mosstall-frontend.vercel.app/se-busca" style="display: inline-block; background-color: #1a237e; color: white; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: bold;">Hacer una oferta</a>
                   </div>
                 `,
               })
@@ -113,7 +124,15 @@ export const getOpenNeeds = async (req: Request, res: Response): Promise<void> =
         createdAt: true,
         updatedAt: true,
         user: {
-          select: { name: true, id: true },
+          select: {
+            id: true,
+            name: true,
+            addresses: {
+              take: 1,
+              orderBy: { createdAt: 'desc' },
+              select: { city: true, province: true },
+            },
+          },
         },
       },
       orderBy: {

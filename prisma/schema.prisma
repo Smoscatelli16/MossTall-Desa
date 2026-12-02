@@ -39,6 +39,13 @@ enum Currency {
   USD
 }
 
+// BRIEF #063B (Task 63B.2): Modalidad de entrega configurada por el vendedor
+enum DeliveryMode {
+  BOTH
+  DELIVERY_ONLY
+  PICKUP_ONLY
+}
+
 // Estado del ítem
 enum ProductCondition {
   NUEVO
@@ -324,28 +331,29 @@ model ProfessionalProfile {
   updatedAt       DateTime  @updatedAt
 }
 
-// 4. Modelo de PRODUCTO (Publicación ligada a la Tienda + Multimoneda BRIEF #061C)
+// 4. Modelo de PRODUCTO (Publicación ligada a la Tienda + Multimoneda #061C + Entrega #063B)
 model Product {
-  id                String      @id @default(uuid())
+  id                String       @id @default(uuid())
 
-  store             Store       @relation("StoreProducts", fields: [storeId], references: [id])
+  store             Store        @relation("StoreProducts", fields: [storeId], references: [id])
   storeId           String
 
-  category          Category?   @relation(fields: [categoryId], references: [id])
+  category          Category?    @relation(fields: [categoryId], references: [id])
   categoryId        String?
 
   suggestedCategory String?
 
-  type              ListingType @default(PRODUCTO)
+  type              ListingType  @default(PRODUCTO)
 
   title             String
-  description       String      @db.Text
+  description       String       @db.Text
   price             Float
-  currency          Currency    @default(ARS)
+  currency          Currency     @default(ARS)
+  deliveryMode      DeliveryMode @default(BOTH)
   images            String[]
-  status            String      @default("DISPONIBLE")
+  status            String       @default("DISPONIBLE")
 
-  stock             Int         @default(1)
+  stock             Int          @default(1)
 
   condition         ProductCondition?
   brand             String?
@@ -353,8 +361,8 @@ model Product {
   year              Int?
   mileage           Int?
 
-  createdAt         DateTime    @default(now())
-  updatedAt         DateTime    @updatedAt
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
 
   transactions      Transaction[]
   questions         Question[]
