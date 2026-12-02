@@ -380,6 +380,83 @@ const MASTER_TAXONOMY: CategoryBranch[] = [
   },
 ];
 
+export const MASTER_CATEGORY_SLUGS = new Set<string>();
+for (const branch of MASTER_TAXONOMY) {
+  for (const root of branch.roots) {
+    MASTER_CATEGORY_SLUGS.add(root.slug);
+    for (const sub of root.children || []) {
+      MASTER_CATEGORY_SLUGS.add(sub.slug);
+      for (const leaf of sub.children || []) {
+        MASTER_CATEGORY_SLUGS.add(leaf.slug);
+      }
+    }
+  }
+}
+
+const normalize = (value: string): string =>
+  value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+const resolveLegacyTargetSlug = (name: string): string => {
+  const n = normalize(name);
+
+  if (n.includes('celular') || n.includes('smartphone') || n.includes('telefono')) {
+    return 'tecnologia-celulares-smartphones';
+  }
+  if (n.includes('computacion') || n.includes('notebook') || n.includes('pc')) {
+    return 'tecnologia-computacion';
+  }
+  if (n.includes('tecnologia') || n.includes('electronica')) {
+    return 'tecnologia';
+  }
+  if (n.includes('auto') || n.includes('camioneta')) {
+    return 'vehiculos-autos-camionetas';
+  }
+  if (n.includes('moto')) {
+    return 'vehiculos-motos';
+  }
+  if (n.includes('vehiculo') || n.includes('rodado')) {
+    return 'vehiculos';
+  }
+  if (n.includes('hogar') || n.includes('mueble') || n.includes('jardin')) {
+    return 'hogar-muebles-jardin';
+  }
+  if (n.includes('herramienta') || n.includes('construccion')) {
+    return 'herramientas-construccion';
+  }
+  if (n.includes('electrodomestico') || n.includes('climatizacion')) {
+    return 'electrodomesticos';
+  }
+  if (n.includes('ropa') || n.includes('indumentaria') || n.includes('calzado') || n.includes('moda')) {
+    return 'indumentaria-calzado';
+  }
+  if (n.includes('deporte') || n.includes('fitness') || n.includes('gimnasio')) {
+    return 'deportes-fitness';
+  }
+  if (n.includes('alimento') || n.includes('regional') || n.includes('mascota') || n.includes('yerba')) {
+    return 'alimentos-regionales-mascotas';
+  }
+  if (n.includes('flete') || n.includes('mudanza') || n.includes('transporte')) {
+    return 'servicios-logistica-fletes';
+  }
+  if (n.includes('servicio') || n.includes('oficio')) {
+    return 'servicios-profesionales-oficios';
+  }
+  if (n.includes('curso') || n.includes('capacitacion')) {
+    return 'infoproductos-capacitaciones';
+  }
+  if (n.includes('ebook') || n.includes('guia') || n.includes('plantilla')) {
+    return 'infoproductos-guias-plantillas';
+  }
+  if (n.includes('infoproducto') || n.includes('digital')) {
+    return 'infoproductos-cursos';
+  }
+
+  return 'otros-productos-especificar';
+};
+
 export async function ensureMasterCategories(prisma: PrismaClient): Promise<void> {
   try {
     let upsertedCount = 0;
@@ -446,31 +523,53 @@ export async function ensureMasterCategories(prisma: PrismaClient): Promise<void
       }
     }
 
-    const legacyCategories = await prisma.category.findMany({
-      select: { id: true, name: true, parentId: true },
+    // Consolidación idempotente de categorías legadas/duplicadas (Task 63A.1)
+    const masterBySlug = new Map<string, string>();
+    const masterRecords = await prisma.category.findMany({
+      where: { slug: { in: Array.from(MASTER_CATEGORY_SLUGS) } },
+      select: { id: true, slug: true },
     });
-
-    for (const cat of legacyCategories) {
-      const lower = cat.name.toLowerCase();
-      const inferredStoreType: ListingType =
-        lower.includes('servicio') || lower.includes('oficio')
-          ? 'SERVICIO'
-          : lower.includes('infoproducto') || lower.includes('digital') || lower.includes('curso')
-            ? 'INFOPRODUCTO'
-            : 'PRODUCTO';
-
-      await prisma.category
-        .update({
-          where: { id: cat.id },
-          data: {
-            level: cat.parentId ? 2 : 1,
-            storeType: inferredStoreType,
-          },
-        })
-        .catch(() => {});
+    for (const rec of masterRecords) {
+      masterBySlug.set(rec.slug, rec.id);
     }
 
-    console.log(`🌳 [Taxonomy]: Catálogo maestro sincronizado (${upsertedCount} nodos activos).`);
+    const legacyCategories = await prisma.category.findMany({
+      where: { slug: { notIn: Array.from(MASTER_CATEGORY_SLUGS) } },
+      orderBy: { level: 'desc' },
+      select: { id: true, name: true, slug: true },
+    });
+
+    let migratedProducts = 0;
+    let cleanedLegacyNodes = 0;
+
+    for (const legacy of legacyCategories) {
+      const targetSlug = resolveLegacyTargetSlug(legacy.name);
+      const targetId = masterBySlug.get(targetSlug);
+
+      if (targetId && targetId !== legacy.id) {
+        const moved = await prisma.product.updateMany({
+          where: { categoryId: legacy.id },
+          data: { categoryId: targetId },
+        });
+        migratedProducts += moved.count;
+      }
+
+      const remainingProducts = await prisma.product.count({
+        where: { categoryId: legacy.id },
+      });
+      const remainingChildren = await prisma.category.count({
+        where: { parentId: legacy.id },
+      });
+
+      if (remainingProducts === 0 && remainingChildren === 0) {
+        await prisma.category.delete({ where: { id: legacy.id } }).catch(() => {});
+        cleanedLegacyNodes++;
+      }
+    }
+
+    console.log(
+      `🌳 [Taxonomy]: Catálogo maestro sincronizado (${upsertedCount} nodos oficiales, ${migratedProducts} productos reasignados, ${cleanedLegacyNodes} duplicados depurados).`
+    );
   } catch (error) {
     console.error('⚠️ [Taxonomy]: Error sincronizando árbol de categorías:', error);
   }

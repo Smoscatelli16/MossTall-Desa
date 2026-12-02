@@ -6,6 +6,14 @@ import { AuthRequest } from '../../middlewares/authMiddleware';
 const EXACT_22_DIGITS = /^\d{22}$/;
 const ALIAS_REGEX = /^[a-zA-Z0-9.-]{6,20}$/;
 
+const slugifyStoreName = (value: string): string =>
+  value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+
 const maskDigits = (val?: string | null): string | null => {
   if (!val) return null;
   const digits = val.replace(/\D/g, '');
@@ -23,6 +31,8 @@ const sanitizeStorePublic = <T extends Record<string, any>>(store: T) => {
   const {
     mpAccessToken,
     mpRefreshToken,
+    mpCollectorId,
+    mpTokenExpiresAt,
     cbu,
     cvu,
     alias,
@@ -37,7 +47,7 @@ const sanitizeStorePublic = <T extends Record<string, any>>(store: T) => {
   return {
     ...safeStore,
     hasBankAccount: Boolean(cbu || cvu || alias),
-    isMpConnected: Boolean(store.mpCollectorId && mpAccessToken),
+    isMpConnected: Boolean(mpCollectorId && mpAccessToken),
   };
 };
 
@@ -91,35 +101,111 @@ export const getMyStores = async (req: AuthRequest, res: Response) => {
 
 export const getStoreById = async (req: Request, res: Response) => {
   try {
-    const { id } = req.params;
-    const store = await prisma.store.findUnique({
-      where: { id },
-      include: {
-        owner: {
-          select: {
-            id: true,
-            name: true,
-            avatarUrl: true,
-            professionalProfile: true,
+    const rawIdentifier = decodeURIComponent(String(req.params.id || '')).trim();
+    if (!rawIdentifier) {
+      return res.status(400).json({ error: 'Identificador de tienda inválido.' });
+    }
+
+    const storeInclude = {
+      address: {
+        select: {
+          city: true,
+          province: true,
+        },
+      },
+      owner: {
+        select: {
+          id: true,
+          name: true,
+          avatarUrl: true,
+          ratingAverage: true,
+          totalReviews: true,
+          createdAt: true,
+          professionalProfile: true,
+          reviewsReceived: {
+            take: 10,
+            orderBy: { createdAt: 'desc' as const },
+            select: {
+              id: true,
+              rating: true,
+              comment: true,
+              createdAt: true,
+              reviewer: { select: { name: true, avatarUrl: true } },
+            },
           },
         },
-        products: {
-          where: {
-            status: 'DISPONIBLE',
-            stock: { gt: 0 },
-          },
-          orderBy: { createdAt: 'desc' },
-          include: { category: { select: { name: true } } },
+      },
+      products: {
+        where: {
+          status: 'DISPONIBLE',
+          stock: { gt: 0 },
         },
+        orderBy: { createdAt: 'desc' as const },
+        include: {
+          category: { select: { id: true, name: true, slug: true } },
+          store: { select: { id: true, name: true, logoUrl: true, type: true, ownerId: true } },
+        },
+      },
+    };
+
+    // 1. Búsqueda directa por ID (UUID) o nombre exacto (case-insensitive)
+    let store = await prisma.store.findFirst({
+      where: {
+        OR: [
+          { id: rawIdentifier },
+          { name: { equals: rawIdentifier, mode: 'insensitive' } },
+        ],
+      },
+      include: storeInclude,
+    });
+
+    // 2. Respaldo por slug normalizado si entró por URL amigable
+    if (!store) {
+      const normalizedTarget = slugifyStoreName(rawIdentifier);
+      if (normalizedTarget) {
+        const candidates = await prisma.store.findMany({
+          select: { id: true, name: true },
+        });
+        const matched = candidates.find((c) => slugifyStoreName(c.name) === normalizedTarget);
+        if (matched) {
+          store = await prisma.store.findUnique({
+            where: { id: matched.id },
+            include: storeInclude,
+          });
+        }
+      }
+    }
+
+    if (!store) {
+      return res.status(404).json({ error: 'Tienda o perfil no encontrado.' });
+    }
+
+    const storeSalesCount = await prisma.transaction.count({
+      where: {
+        sellerId: store.ownerId,
+        state: 'FUNDS_RELEASED',
       },
     });
 
-    if (!store) return res.status(404).json({ error: 'Tienda o perfil no encontrado.' });
+    const effectiveRatingAverage =
+      Number(store.ratingAverage) > 0
+        ? Number(store.ratingAverage)
+        : Number(store.owner.ratingAverage || 0);
 
-    res.json(sanitizeStorePublic(store));
+    const effectiveTotalReviews =
+      store.totalReviews > 0 ? store.totalReviews : store.owner.totalReviews || 0;
+
+    const effectiveTotalSales = Math.max(store.totalSales || 0, storeSalesCount);
+
+    return res.status(200).json({
+      ...sanitizeStorePublic(store),
+      effectiveRatingAverage,
+      effectiveTotalReviews,
+      effectiveTotalSales,
+    });
   } catch (error) {
     console.error('Error al obtener la tienda:', error);
-    res.status(500).json({ error: 'Error interno al cargar la tienda.' });
+    return res.status(500).json({ error: 'Error interno al cargar la tienda.' });
   }
 };
 

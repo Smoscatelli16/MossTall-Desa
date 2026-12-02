@@ -13,6 +13,7 @@ const router = Router();
 
 // Rutas Públicas
 router.get('/stores', getStores);
+router.get('/stores/public/:id', getStoreById);
 router.get('/stores/:id', getStoreById);
 
 // Rutas Protegidas

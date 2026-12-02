@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { ListingType, Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
+import { MASTER_CATEGORY_SLUGS } from '../../services/categorySeedService';
 
 const ALLOWED_CURRENCIES = ['ARS', 'USD'] as const;
 type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];
@@ -70,16 +71,21 @@ export const getCategories = async (req: Request, res: Response) => {
       ? (rawStoreType as ListingType)
       : undefined;
 
+    const officialSlugs = Array.from(MASTER_CATEGORY_SLUGS);
+
     const categories = await prisma.category.findMany({
       where: {
         parentId: null,
+        slug: { in: officialSlugs },
         ...(storeTypeFilter ? { storeType: storeTypeFilter } : {}),
       },
       include: {
         children: {
+          where: { slug: { in: officialSlugs } },
           orderBy: { name: 'asc' },
           include: {
             children: {
+              where: { slug: { in: officialSlugs } },
               orderBy: { name: 'asc' },
             },
           },
@@ -335,7 +341,6 @@ export const getProductDetail = async (req: Request, res: Response) => {
       }),
     ]);
 
-    // Construimos la cadena ordenada de breadcrumbs de categoría (Nivel 1 -> Nivel 2 -> Nivel 3)
     const categoryBreadcrumb: Array<{ id: string; name: string; slug: string; level: number }> = [];
     if (product.category) {
       if (product.category.parent?.parent) {
