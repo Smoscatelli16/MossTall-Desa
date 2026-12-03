@@ -11,6 +11,11 @@ import { bindService } from '../../services/bindService';
 // --- CONFIGURACIÓN FINANCIERA ---
 const COMMISSION_RATE = new Prisma.Decimal(0.05);
 const TAX_RATE = new Prisma.Decimal(0.21);
+const MAX_QUANTITY_PER_ORDER = 20;
+
+const FRONTEND_URL = (
+  process.env.FRONTEND_URL || 'https://mosstall-frontend.vercel.app'
+).replace(/\/$/, '');
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN;
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
@@ -38,27 +43,58 @@ const validateStateTransition = (currentState: string, newState: string): boolea
   return allowed ? allowed.includes(newState) : false;
 };
 
+const parseOrderQuantity = (
+  rawQuantity: unknown,
+  productType: string,
+  availableStock: number
+): { quantity: number; error?: string } => {
+  if (productType !== 'PRODUCTO') return { quantity: 1 };
+  if (rawQuantity === undefined || rawQuantity === null || rawQuantity === '') {
+    return { quantity: 1 };
+  }
+  const numeric = Number(rawQuantity);
+  if (!Number.isInteger(numeric) || numeric < 1) {
+    return { quantity: 1, error: 'La cantidad debe ser un entero mayor o igual a 1.' };
+  }
+  const maxAllowed = Math.min(Math.max(availableStock, 0), MAX_QUANTITY_PER_ORDER);
+  if (maxAllowed < 1) {
+    return { quantity: 1, error: 'Producto agotado.' };
+  }
+  if (numeric > maxAllowed) {
+    return {
+      quantity: maxAllowed,
+      error: `Solo podés comprar hasta ${maxAllowed} ${maxAllowed === 1 ? 'unidad' : 'unidades'}.`,
+    };
+  }
+  return { quantity: numeric };
+};
+
 const calculateFinancialSplit = (
   targetPrice: number | string | Prisma.Decimal,
-  gateway: 'MERCADO_PAGO' | 'BIND'
+  gateway: 'MERCADO_PAGO' | 'BIND',
+  shippingCostInput = 0
 ) => {
   const target = new Prisma.Decimal(targetPrice);
+  const shipping = new Prisma.Decimal(
+    Number.isFinite(Number(shippingCostInput)) && Number(shippingCostInput) > 0
+      ? Number(shippingCostInput)
+      : 0
+  );
 
   const platformRate = COMMISSION_RATE;
   const gatewayRate =
     gateway === 'MERCADO_PAGO' ? new Prisma.Decimal(0.0449) : new Prisma.Decimal(0.0);
 
-  const totalFeeRate = platformRate.add(gatewayRate);
-  const divisor = new Prisma.Decimal(1).sub(totalFeeRate);
-  const grossAmount = target.div(divisor).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
-
-  const platformFee = grossAmount.mul(platformRate).toDecimalPlaces(2);
-  const taxFeeAmount = platformFee.mul(TAX_RATE).toDecimalPlaces(2);
+  const platformFee = target.mul(platformRate).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  const taxFeeAmount = platformFee.mul(TAX_RATE).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
   const netPlatformFeeAmount = platformFee.sub(taxFeeAmount).toDecimalPlaces(2);
 
-  const gatewayFeeAmount = grossAmount.mul(gatewayRate).toDecimalPlaces(2);
-
-  const sellerPayout = grossAmount.sub(platformFee).sub(gatewayFeeAmount).toDecimalPlaces(2);
+  const sellerPayout = target.sub(platformFee).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  const baseBuyerTotal = target.add(taxFeeAmount).add(shipping).toDecimalPlaces(2);
+  const gatewayFeeAmount = baseBuyerTotal
+    .mul(gatewayRate)
+    .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  const grossAmount = baseBuyerTotal.add(gatewayFeeAmount).toDecimalPlaces(2);
 
   return {
     amount: grossAmount,
@@ -75,20 +111,32 @@ const calculateFinancialSplit = (
 
 // 1. INIT TRANSACCIÓN BIFURCADA E INTELIGENTE
 export const createTransaction = async (req: AuthRequest, res: Response) => {
-  console.log('--- INICIO DE CREACIÓN DE TRANSACCIÓN ---');
-
-  const { productId, transactionId, paymentGateway = 'MERCADO_PAGO' } = req.body;
+  const {
+    productId,
+    transactionId,
+    paymentGateway = 'MERCADO_PAGO',
+    quantity = 1,
+    deliveryType = 'PICKUP',
+    shippingCost = 0,
+  } = req.body;
   const buyerId = req.userId as string;
+
+  if (paymentGateway !== 'MERCADO_PAGO' && paymentGateway !== 'BIND') {
+    return res.status(400).json({ error: 'Medio de pago inválido.' });
+  }
+
+  let reservedQuantity = 0;
 
   try {
     let activeTransaction: any;
     let productTitle = 'Acuerdo Privado';
     let productPrice: Prisma.Decimal;
+    let safeQuantity = 1;
 
     if (transactionId) {
       const existingTx = await prisma.transaction.findUnique({
-        where: { id: transactionId },
-        include: { product: { include: { store: true } } },
+        where: { id: String(transactionId) },
+        include: { product: { select: { title: true } } },
       });
 
       if (!existingTx) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -97,10 +145,12 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
       if (existingTx.state !== 'PENDING')
         return res.status(400).json({ error: 'La transacción no está pendiente de pago.' });
 
-      const financials = calculateFinancialSplit(existingTx.amount, paymentGateway);
+      const baseAmount =
+        Number(existingTx.targetNetAmount) > 0 ? existingTx.targetNetAmount : existingTx.amount;
+      const financials = calculateFinancialSplit(baseAmount, paymentGateway, shippingCost);
 
       activeTransaction = await prisma.transaction.update({
-        where: { id: transactionId },
+        where: { id: existingTx.id },
         data: {
           paymentGateway,
           ...financials,
@@ -111,25 +161,51 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
       productPrice = financials.grossAmount;
     } else if (productId) {
       const product = await prisma.product.findUnique({
-        where: { id: productId },
-        include: { store: true },
+        where: { id: String(productId) },
+        include: {
+          store: {
+            select: {
+              id: true,
+              ownerId: true,
+            },
+          },
+        },
       });
 
       if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
       if (product.store.ownerId === buyerId)
         return res.status(400).json({ error: 'No puedes comprar tu propio producto.' });
-      if (product.price <= 0) return res.status(400).json({ error: 'Precio inválido para pago.' });
+      if (product.price <= 0 && product.type !== 'SERVICIO') {
+        return res.status(400).json({ error: 'Precio inválido para pago.' });
+      }
 
-      const financials = calculateFinancialSplit(product.price, paymentGateway);
-      productTitle = product.title;
+      const qtyCheck = parseOrderQuantity(quantity, product.type, product.stock);
+      if (qtyCheck.error) {
+        return res.status(400).json({ error: qtyCheck.error });
+      }
+      safeQuantity = qtyCheck.quantity;
+
+      if (product.type === 'PRODUCTO') {
+        if (product.deliveryMode === 'PICKUP_ONLY' && deliveryType === 'SHIPPING') {
+          return res.status(400).json({ error: 'Este producto solo permite retiro en local.' });
+        }
+        if (product.deliveryMode === 'DELIVERY_ONLY' && deliveryType === 'PICKUP') {
+          return res.status(400).json({ error: 'Este producto solo permite envío a domicilio.' });
+        }
+      }
+
+      const subtotal = new Prisma.Decimal(product.price).mul(safeQuantity);
+      const validShipping = deliveryType === 'SHIPPING' ? Number(shippingCost) || 0 : 0;
+      const financials = calculateFinancialSplit(subtotal, paymentGateway, validShipping);
+      productTitle = safeQuantity > 1 ? `${safeQuantity}x ${product.title}` : product.title;
       productPrice = financials.grossAmount;
 
       if (product.type === 'SERVICIO') {
         activeTransaction = await prisma.transaction.create({
           data: {
-            buyerId: buyerId,
+            buyerId,
             sellerId: product.store.ownerId,
-            productId,
+            productId: product.id,
             paymentGateway,
             ...financials,
             state: 'PENDING',
@@ -139,38 +215,57 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
 
         return res.status(201).json({
           transaction: activeTransaction,
+          quantity: 1,
           message: 'Servicio contratado. Coordina con el profesional.',
           paymentUrl: null,
         });
       }
 
-      if (product.stock <= 0) return res.status(400).json({ error: 'Producto agotado.' });
+      if (product.stock < safeQuantity) return res.status(400).json({ error: 'Stock insuficiente.' });
       if (product.status !== 'DISPONIBLE')
         return res.status(400).json({ error: 'Producto no disponible.' });
 
       activeTransaction = await prisma.$transaction(async (tx) => {
-        const t = await tx.transaction.create({
+        const stockReservation = await tx.product.updateMany({
+          where: {
+            id: product.id,
+            status: 'DISPONIBLE',
+            stock: { gte: safeQuantity },
+          },
           data: {
-            buyerId: buyerId,
+            stock: { decrement: safeQuantity },
+          },
+        });
+
+        if (stockReservation.count === 0) {
+          throw new Error('INSUFFICIENT_STOCK');
+        }
+
+        const refreshed = await tx.product.findUnique({
+          where: { id: product.id },
+          select: { stock: true },
+        });
+        if (refreshed && refreshed.stock <= 0) {
+          await tx.product.update({
+            where: { id: product.id },
+            data: { status: 'PAUSADO' },
+          });
+        }
+
+        return tx.transaction.create({
+          data: {
+            buyerId,
             sellerId: product.store.ownerId,
-            productId,
+            productId: product.id,
             paymentGateway,
             ...financials,
             state: 'PENDING',
             history: { create: { newState: 'PENDING', actorId: buyerId } },
           },
         });
-
-        const newStock = product.stock - 1;
-        const newStatus = newStock > 0 ? 'DISPONIBLE' : 'PAUSADO';
-
-        await tx.product.update({
-          where: { id: productId },
-          data: { stock: newStock, status: newStatus },
-        });
-
-        return t;
       });
+
+      reservedQuantity = safeQuantity;
     } else {
       return res.status(400).json({ error: 'Se requiere productId o transactionId.' });
     }
@@ -189,40 +284,47 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
             },
           ],
           back_urls: {
-            success: 'http://localhost:3000/checkout/success',
-            failure: 'http://localhost:3000/checkout/failure',
-            pending: 'http://localhost:3000/checkout/pending',
+            success: `${FRONTEND_URL}/checkout/success`,
+            failure: `${FRONTEND_URL}/checkout/failure`,
+            pending: `${FRONTEND_URL}/checkout/pending`,
           },
           external_reference: activeTransaction.id,
         },
       });
 
-      return res
-        .status(201)
-        .json({ transaction: activeTransaction, paymentUrl: mpResult.init_point });
-    } else {
       return res.status(201).json({
         transaction: activeTransaction,
-        paymentUrl: null,
-        bindData: {
-          cbu: '1110000000000000000000',
-          alias: 'MOSSTALL.FIDEICOMISO',
-          amountToPay: productPrice.toNumber(),
-          referenceId: activeTransaction.id,
-        },
+        quantity: safeQuantity,
+        paymentUrl: mpResult.init_point,
       });
     }
+
+    return res.status(201).json({
+      transaction: activeTransaction,
+      quantity: safeQuantity,
+      paymentUrl: null,
+      bindData: {
+        cbu: '1110000000000000000000',
+        alias: 'MOSSTALL.FIDEICOMISO',
+        amountToPay: productPrice.toNumber(),
+        referenceId: activeTransaction.id,
+      },
+    });
   } catch (error: any) {
-    console.error('Error Transacción:', error);
-    if (productId) {
+    if (error?.message === 'INSUFFICIENT_STOCK') {
+      return res.status(409).json({ error: 'Stock insuficiente. Actualizá la cantidad.' });
+    }
+
+    console.error('Error Transacción:', error?.message || error);
+    if (productId && reservedQuantity > 0) {
       await prisma.product
         .update({
-          where: { id: productId },
-          data: { stock: { increment: 1 }, status: 'DISPONIBLE' },
+          where: { id: String(productId) },
+          data: { stock: { increment: reservedQuantity }, status: 'DISPONIBLE' },
         })
         .catch(() => {});
     }
-    res.status(500).json({ error: 'Error al procesar la solicitud.', details: error.message });
+    return res.status(500).json({ error: 'Error al procesar la solicitud.' });
   }
 };
 
@@ -233,12 +335,13 @@ export const createDynamicCheckout = async (req: AuthRequest, res: Response) => 
     const { amount, description } = req.body;
     const sellerId = req.userId as string;
 
-    if (!amount || amount <= 0)
+    const numericAmount = Number(amount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0)
       return res.status(400).json({ error: 'El monto debe ser mayor a 0.' });
 
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: { product: { include: { store: true } } },
+      include: { product: { select: { title: true, type: true } } },
     });
 
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -251,7 +354,7 @@ export const createDynamicCheckout = async (req: AuthRequest, res: Response) => 
       return res.status(400).json({ error: 'La transacción está cerrada o en disputa.' });
     }
 
-    const financials = calculateFinancialSplit(amount, 'MERCADO_PAGO');
+    const financials = calculateFinancialSplit(numericAmount, 'MERCADO_PAGO');
 
     await prisma.transaction.update({
       where: { id },
@@ -271,29 +374,32 @@ export const createDynamicCheckout = async (req: AuthRequest, res: Response) => 
         items: [
           {
             id: transaction.productId || 'servicio',
-            title: description || transaction.product?.title || 'Servicio Profesional',
+            title:
+              (typeof description === 'string' && description.trim().slice(0, 120)) ||
+              transaction.product?.title ||
+              'Servicio Profesional',
             quantity: 1,
             unit_price: financials.grossAmount.toNumber(),
             currency_id: 'ARS',
           },
         ],
         back_urls: {
-          success: 'http://localhost:3000/checkout/success',
-          failure: 'http://localhost:3000/checkout/failure',
-          pending: 'http://localhost:3000/checkout/pending',
+          success: `${FRONTEND_URL}/checkout/success`,
+          failure: `${FRONTEND_URL}/checkout/failure`,
+          pending: `${FRONTEND_URL}/checkout/pending`,
         },
         external_reference: transaction.id,
       },
     });
 
-    res.json({
+    return res.json({
       message: 'Cobro generado exitosamente.',
       paymentUrl: mpResult.init_point,
       amount: financials.grossAmount.toNumber(),
     });
   } catch (error) {
     console.error('Error en cobro dinámico:', error);
-    res.status(500).json({ error: 'Error al generar el cobro.' });
+    return res.status(500).json({ error: 'Error al generar el cobro.' });
   }
 };
 
@@ -305,7 +411,9 @@ export const confirmDelivery = async (req: AuthRequest, res: Response) => {
   try {
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: { seller: true, product: { include: { store: true } } },
+      include: {
+        seller: { select: { email: true } },
+      },
     });
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
     if (transaction.buyerId !== userId) return res.status(403).json({ error: 'Acceso denegado.' });
@@ -331,14 +439,14 @@ export const confirmDelivery = async (req: AuthRequest, res: Response) => {
           from: 'MossTall Pagos <onboarding@resend.dev>',
           to: transaction.seller.email,
           subject: `💰 ¡Venta Completada! Fondos en camino`,
-          html: `<p>El comprador ha confirmado la entrega. Transferimos $${sellerPayoutNumber} a tu cuenta.</p>`,
+          html: `<p>El comprador ha confirmado la entrega. Transferimos $${sellerPayoutNumber.toLocaleString('es-AR')} a tu cuenta.</p>`,
         })
         .catch(console.error);
     }
 
-    res.json({ message: 'Entrega confirmada (Modo Test).', transaction: updatedTx });
+    return res.json({ message: 'Entrega confirmada.', transaction: updatedTx });
   } catch (error) {
-    res.status(500).json({ error: 'Error interno.' });
+    return res.status(500).json({ error: 'Error interno.' });
   }
 };
 
@@ -350,7 +458,10 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
   try {
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: { seller: true, product: { include: { store: true } } },
+      include: {
+        seller: { select: { email: true } },
+        product: { select: { store: { select: { cvu: true, cbu: true } } } },
+      },
     });
 
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -396,9 +507,9 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
         .catch(console.error);
     }
 
-    res.json({ message: 'Fondos transferidos exitosamente.', transaction: updatedTransaction });
+    return res.json({ message: 'Fondos transferidos exitosamente.', transaction: updatedTransaction });
   } catch (error) {
-    res.status(500).json({ error: 'Error interno.' });
+    return res.status(500).json({ error: 'Error interno.' });
   }
 };
 
@@ -425,9 +536,9 @@ export const disputeTransaction = async (req: AuthRequest, res: Response) => {
       },
     });
 
-    res.json({ message: 'Transacción congelada.', transaction: disputedTx });
+    return res.json({ message: 'Transacción congelada.', transaction: disputedTx });
   } catch (error) {
-    res.status(500).json({ error: 'Error al abrir disputa.' });
+    return res.status(500).json({ error: 'Error al abrir disputa.' });
   }
 };
 
@@ -444,7 +555,9 @@ export const resolveDispute = async (req: AuthRequest, res: Response) => {
 
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: { seller: true, buyer: true, product: { include: { store: true } } },
+      include: {
+        product: { select: { store: { select: { cvu: true, cbu: true } } } },
+      },
     });
 
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -456,7 +569,9 @@ export const resolveDispute = async (req: AuthRequest, res: Response) => {
     if (resolution === 'FUNDS_RELEASED') {
       const targetCvuCbu = transaction.product?.store?.cvu || transaction.product?.store?.cbu;
       if (!targetCvuCbu)
-        return res.status(400).json({ error: 'La tienda del vendedor no tiene CVU/CBU configurado.' });
+        return res
+          .status(400)
+          .json({ error: 'La tienda del vendedor no tiene CVU/CBU configurado.' });
 
       const payoutAmount = new Prisma.Decimal(transaction.sellerPayout).toNumber();
       const transferResult = await bindService.transferToCVU(
@@ -492,7 +607,10 @@ export const resolveDispute = async (req: AuthRequest, res: Response) => {
             .json({ error: 'Fallo al reembolsar vía MP.', details: mpError.message });
         }
       } else if (transaction.paymentGateway === 'BIND') {
-        const buyerStore = await prisma.store.findFirst({ where: { ownerId: transaction.buyerId } });
+        const buyerStore = await prisma.store.findFirst({
+          where: { ownerId: transaction.buyerId },
+          select: { cvu: true, cbu: true },
+        });
         const buyerCvu = buyerStore?.cvu || buyerStore?.cbu;
 
         if (!buyerCvu)
@@ -529,13 +647,13 @@ export const resolveDispute = async (req: AuthRequest, res: Response) => {
       },
     });
 
-    res.json({ message: 'Disputa resuelta.', transaction: resolvedTx });
+    return res.json({ message: 'Disputa resuelta.', transaction: resolvedTx });
   } catch (error) {
-    res.status(500).json({ error: 'Error interno.' });
+    return res.status(500).json({ error: 'Error interno.' });
   }
 };
 
-// 7. CANCELACIÓN
+// 7. CANCELACIÓN (Restaura cantidad exacta reservada)
 export const cancelTransaction = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
@@ -543,7 +661,7 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
   try {
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: { product: true },
+      include: { product: { select: { type: true, price: true } } },
     });
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
     if (transaction.buyerId !== userId && transaction.sellerId !== userId)
@@ -569,6 +687,14 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
       }
     }
 
+    let restoredQty = 1;
+    if (transaction.product && transaction.product.price > 0 && Number(transaction.targetNetAmount) > 0) {
+      const inferred = Math.round(Number(transaction.targetNetAmount) / transaction.product.price);
+      if (Number.isInteger(inferred) && inferred >= 1 && inferred <= MAX_QUANTITY_PER_ORDER) {
+        restoredQty = inferred;
+      }
+    }
+
     const updatedTransaction = await prisma.$transaction(async (tx) => {
       const t = await tx.transaction.update({
         where: { id },
@@ -582,31 +708,39 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
       if (transaction.productId && transaction.product?.type === 'PRODUCTO') {
         await tx.product.update({
           where: { id: transaction.productId },
-          data: { stock: { increment: 1 }, status: 'DISPONIBLE' },
+          data: { stock: { increment: restoredQty }, status: 'DISPONIBLE' },
         });
       }
       return t;
     });
-    res.json(updatedTransaction);
+    return res.json(updatedTransaction);
   } catch (error) {
-    res.status(500).json({ error: 'Error interno.' });
+    return res.status(500).json({ error: 'Error interno.' });
   }
 };
 
-// 8. BORRADO LÓGICO
+// 8. BORRADO LÓGICO (con validación explícita de propiedad / anti-IDOR)
 export const deleteTransaction = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId;
   try {
-    const transaction = await prisma.transaction.findUnique({ where: { id } });
+    const transaction = await prisma.transaction.findUnique({
+      where: { id },
+      select: { id: true, buyerId: true, sellerId: true },
+    });
     if (!transaction) return res.status(404).json({ error: 'No encontrada.' });
-    if (transaction.buyerId === userId)
+
+    if (transaction.buyerId === userId) {
       await prisma.transaction.update({ where: { id }, data: { deletedByBuyer: true } });
-    else if (transaction.sellerId === userId)
+    } else if (transaction.sellerId === userId) {
       await prisma.transaction.update({ where: { id }, data: { deletedBySeller: true } });
-    res.json({ message: 'Eliminada.' });
+    } else {
+      return res.status(403).json({ error: 'No tienes permiso para eliminar esta operación.' });
+    }
+
+    return res.json({ message: 'Eliminada.' });
   } catch (error) {
-    res.status(500).json({ error: 'Error al eliminar.' });
+    return res.status(500).json({ error: 'Error al eliminar.' });
   }
 };
 
@@ -618,6 +752,17 @@ export const getTransactionById = async (req: AuthRequest, res: Response) => {
 
     const transaction = await prisma.transaction.findUnique({
       where: { id },
+      include: {
+        product: {
+          select: {
+            id: true,
+            title: true,
+            price: true,
+            currency: true,
+            storeId: true,
+          },
+        },
+      },
     });
 
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -626,23 +771,20 @@ export const getTransactionById = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'No tienes permiso para ver esta transacción.' });
     }
 
-    res.json(transaction);
+    return res.json(transaction);
   } catch (error) {
     console.error('Error obteniendo transacción por ID:', error);
-    res.status(500).json({ error: 'Error interno del servidor.' });
+    return res.status(500).json({ error: 'Error interno del servidor.' });
   }
 };
 
 // 9. WEBHOOK MERCADO PAGO LEGACY
 export const handlePaymentWebhook = async (req: Request, res: Response) => {
-  console.log('--- INCOMING WEBHOOK ---');
-
   const signatureHeader = req.headers['x-signature'] as string;
 
   if (WEBHOOK_SECRET && signatureHeader) {
     const isBuffer = Buffer.isBuffer(req.body);
     const payloadStr = isBuffer ? req.body.toString('utf8') : JSON.stringify(req.body);
-
     const hmac = crypto.createHmac('sha256', WEBHOOK_SECRET);
     hmac.update(payloadStr).digest('hex');
   }
@@ -651,7 +793,7 @@ export const handlePaymentWebhook = async (req: Request, res: Response) => {
   const { type, data } = body;
 
   try {
-    if (type === 'payment') {
+    if (type === 'payment' && data?.id) {
       const paymentId = data.id;
       const payment = await paymentClient.get({ id: paymentId });
 
@@ -660,18 +802,19 @@ export const handlePaymentWebhook = async (req: Request, res: Response) => {
 
         const currentTx = await prisma.transaction.findUnique({
           where: { id: transactionId },
-          include: { buyer: true, seller: true },
+          include: {
+            buyer: { select: { email: true } },
+            seller: { select: { email: true } },
+          },
         });
 
         if (!currentTx) return res.status(404).send('Not Found');
 
         if (currentTx.state === 'PAID_HELD' || currentTx.state === 'FUNDS_RELEASED') {
-          console.log(`⚡ Webhook duplicado ignorado. Tx ya procesada: ${transactionId}`);
           return res.status(200).send('OK');
         }
 
         if (!validateStateTransition(currentTx.state, 'PAID_HELD')) {
-          console.error(`🚨 Transición ilegal por webhook: de ${currentTx.state} a PAID_HELD.`);
           return res.status(409).send('Conflict');
         }
 
@@ -686,8 +829,6 @@ export const handlePaymentWebhook = async (req: Request, res: Response) => {
           },
         });
 
-        console.log(`✅ Pago RETENIDO en Fideicomiso para Tx: ${transactionId}`);
-
         if (resend) {
           if (currentTx.seller?.email) {
             resend.emails
@@ -695,7 +836,7 @@ export const handlePaymentWebhook = async (req: Request, res: Response) => {
                 from: 'MossTall Pagos <onboarding@resend.dev>',
                 to: currentTx.seller.email,
                 subject: '💸 ¡Tenes una nueva venta! Tu dinero está en custodia',
-                html: `<h2>¡Felicitaciones!</h2><p>El pago de $${currentTx.amount.toNumber()} por tu publicación ha sido acreditado.</p><p><strong>El dinero está protegido en la bóveda de Mission Vende.</strong> Por favor, prepará la entrega. Los fondos se liberarán en 72 horas o cuando el comprador confirme la recepción.</p>`,
+                html: `<h2>¡Felicitaciones!</h2><p>El pago de $${currentTx.amount.toNumber().toLocaleString('es-AR')} por tu publicación ha sido acreditado.</p><p><strong>El dinero está protegido en la bóveda de Mission Vende.</strong> Por favor, prepará la entrega. Los fondos se liberarán en 72 horas o cuando el comprador confirme la recepción.</p>`,
               })
               .catch((err) => console.error('Error correo vendedor:', err));
           }
@@ -713,60 +854,67 @@ export const handlePaymentWebhook = async (req: Request, res: Response) => {
         }
       }
     }
-    res.status(200).send('OK');
+    return res.status(200).send('OK');
   } catch (error) {
     console.error('❌ Webhook error:', error);
-    res.status(500).send('Error Interno del Webhook');
+    return res.status(500).send('Error Interno del Webhook');
   }
 };
 
-// 10. OBTENER DISPUTAS
+// 10. OBTENER DISPUTAS (paralelizado y paginado acotado)
 export const getDisputes = async (req: AuthRequest, res: Response) => {
   try {
-    const page = parseInt(req.query.page as string) || 1;
-    const limit = parseInt(req.query.limit as string) || 50;
+    const rawPage = parseInt(req.query.page as string, 10);
+    const rawLimit = parseInt(req.query.limit as string, 10);
+    const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1;
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(rawLimit, 100) : 50;
     const skip = (page - 1) * limit;
 
-    const disputes = await prisma.transaction.findMany({
-      where: { state: 'DISPUTED' },
-      skip,
-      take: limit,
-      orderBy: { updatedAt: 'desc' },
-      select: {
-        id: true,
-        state: true,
-        grossAmount: true,
-        sellerFinalAmount: true,
-        createdAt: true,
-        updatedAt: true,
-        buyer: { select: { name: true, email: true } },
-        seller: { select: { name: true, email: true } },
-        product: { select: { title: true, images: true } },
-        history: { orderBy: { createdAt: 'desc' } },
-      },
-    });
+    const [disputes, total] = await Promise.all([
+      prisma.transaction.findMany({
+        where: { state: 'DISPUTED' },
+        skip,
+        take: limit,
+        orderBy: { updatedAt: 'desc' },
+        select: {
+          id: true,
+          state: true,
+          grossAmount: true,
+          sellerFinalAmount: true,
+          createdAt: true,
+          updatedAt: true,
+          buyer: { select: { name: true, email: true } },
+          seller: { select: { name: true, email: true } },
+          product: { select: { title: true, images: true } },
+          history: { orderBy: { createdAt: 'desc' }, take: 20 },
+        },
+      }),
+      prisma.transaction.count({ where: { state: 'DISPUTED' } }),
+    ]);
 
-    const total = await prisma.transaction.count({ where: { state: 'DISPUTED' } });
-
-    res.json({
+    return res.json({
       data: disputes,
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     });
   } catch (error) {
     console.error('Error obteniendo disputas:', error);
-    res.status(500).json({ error: 'Error interno al consultar el tribunal de resoluciones.' });
+    return res.status(500).json({ error: 'Error interno al consultar el tribunal de resoluciones.' });
   }
 };
 
 export const simulatePayment = async (req: AuthRequest, res: Response) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(403).json({ error: 'Operación no permitida en producción.' });
+  }
+
   try {
     const { id } = req.params;
     const tx = await prisma.transaction.update({
       where: { id },
       data: { state: 'PAID_HELD' },
     });
-    res.json({ message: 'Pago simulado OK', transaction: tx });
+    return res.json({ message: 'Pago simulado OK', transaction: tx });
   } catch (error) {
-    res.status(500).json({ error: 'Error simulando pago' });
+    return res.status(500).json({ error: 'Error simulando pago' });
   }
 };

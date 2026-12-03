@@ -12,6 +12,40 @@ const BASE_FEE = 1500;
 const PER_KM_RATE = 350;
 const MIN_SHIPPING_COST = 2000;
 const ROUTE_MULTIPLIER = 1.3;
+const MAX_QUANTITY_PER_ORDER = 20;
+
+const parseValidatedQuantity = (
+  rawQuantity: unknown,
+  productType: string,
+  availableStock: number
+): { quantity: number; error?: string } => {
+  if (productType !== 'PRODUCTO') {
+    return { quantity: 1 };
+  }
+
+  if (rawQuantity === undefined || rawQuantity === null || rawQuantity === '') {
+    return { quantity: 1 };
+  }
+
+  const numeric = Number(rawQuantity);
+  if (!Number.isInteger(numeric) || numeric < 1) {
+    return { quantity: 1, error: 'La cantidad debe ser un número entero mayor o igual a 1.' };
+  }
+
+  const maxAllowed = Math.min(Math.max(availableStock, 0), MAX_QUANTITY_PER_ORDER);
+  if (maxAllowed < 1) {
+    return { quantity: 1, error: 'El producto ya no tiene stock disponible.' };
+  }
+
+  if (numeric > maxAllowed) {
+    return {
+      quantity: maxAllowed,
+      error: `Solo podés comprar hasta ${maxAllowed} ${maxAllowed === 1 ? 'unidad' : 'unidades'} en esta operación.`,
+    };
+  }
+
+  return { quantity: numeric };
+};
 
 const calculateHaversineShipping = (
   lat1: number,
@@ -38,10 +72,12 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
   try {
     const {
       productId,
+      quantity = 1,
       shippingCost = 0,
       applyGatewaySurcharge = false,
     } = req.body as {
       productId?: string;
+      quantity?: number;
       shippingCost?: number;
       applyGatewaySurcharge?: boolean;
     };
@@ -52,8 +88,12 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
     }
 
     const product = await prisma.product.findUnique({
-      where: { id: productId },
-      include: {
+      where: { id: String(productId) },
+      select: {
+        id: true,
+        price: true,
+        stock: true,
+        type: true,
         store: {
           select: {
             id: true,
@@ -70,14 +110,28 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
       return;
     }
 
+    const qtyCheck = parseValidatedQuantity(quantity, product.type, product.stock);
+    if (qtyCheck.error) {
+      res.status(400).json({ error: qtyCheck.error });
+      return;
+    }
+
+    const safeShipping = Number(shippingCost);
+    const validShipping = Number.isFinite(safeShipping) && safeShipping >= 0 ? safeShipping : 0;
+    const subtotal = round2(product.price * qtyCheck.quantity);
+
     const breakdown = calculateCheckoutAmounts({
-      productPrice: product.price,
-      shippingCost: Number(shippingCost) || 0,
+      productPrice: subtotal,
+      shippingCost: validShipping,
       applyGatewaySurcharge: Boolean(applyGatewaySurcharge),
     });
 
     res.json({
       productId: product.id,
+      quantity: qtyCheck.quantity,
+      unitPrice: product.price,
+      subtotal,
+      maxQuantity: product.type === 'PRODUCTO' ? Math.min(product.stock, MAX_QUANTITY_PER_ORDER) : 1,
       isMpSplitEnabled: Boolean(product.store.mpCollectorId && product.store.mpAccessToken),
       breakdown,
     });
@@ -96,12 +150,14 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
 
   const {
     productId,
+    quantity = 1,
     deliveryType = 'PICKUP',
     addressId,
     idempotencyKey,
     brickFormData,
   } = req.body as {
     productId?: string;
+    quantity?: number;
     deliveryType?: 'DELIVERY' | 'PICKUP';
     addressId?: string;
     idempotencyKey?: string;
@@ -122,17 +178,23 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
     return;
   }
 
-  let reservedStock = false;
+  let reservedQuantity = 0;
 
   try {
-    const product = await prisma.product.findUnique({
-      where: { id: productId },
-      include: {
-        store: {
-          include: { address: true },
+    const [product, buyer] = await Promise.all([
+      prisma.product.findUnique({
+        where: { id: String(productId) },
+        include: {
+          store: {
+            include: { address: true },
+          },
         },
-      },
-    });
+      }),
+      prisma.user.findUnique({
+        where: { id: buyerId },
+        select: { email: true, dni: true },
+      }),
+    ]);
 
     if (!product) {
       res.status(404).json({ error: 'Publicación no encontrada.' });
@@ -147,6 +209,24 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
     if (product.status !== 'DISPONIBLE' || (product.type === 'PRODUCTO' && product.stock <= 0)) {
       res.status(400).json({ error: 'El producto ya no tiene stock disponible.' });
       return;
+    }
+
+    const qtyCheck = parseValidatedQuantity(quantity, product.type, product.stock);
+    if (qtyCheck.error) {
+      res.status(400).json({ error: qtyCheck.error });
+      return;
+    }
+    const safeQuantity = qtyCheck.quantity;
+
+    if (product.type === 'PRODUCTO') {
+      if (product.deliveryMode === 'PICKUP_ONLY' && deliveryType === 'DELIVERY') {
+        res.status(400).json({ error: 'Este artículo solo permite retiro en local.' });
+        return;
+      }
+      if (product.deliveryMode === 'DELIVERY_ONLY' && deliveryType !== 'DELIVERY') {
+        res.status(400).json({ error: 'Este artículo solo permite envío a domicilio.' });
+        return;
+      }
     }
 
     if (!product.store.mpCollectorId || !product.store.mpAccessToken) {
@@ -170,7 +250,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       }
 
       const destAddress = await prisma.address.findFirst({
-        where: { id: addressId, userId: buyerId },
+        where: { id: String(addressId), userId: buyerId },
       });
 
       if (!destAddress || !destAddress.latitude || !destAddress.longitude) {
@@ -196,19 +276,43 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       originAddressId = originAddress.id;
     }
 
+    const subtotal = round2(product.price * safeQuantity);
     const applySurcharge = brickFormData.payment_method_id !== 'account_money';
     const amounts = calculateCheckoutAmounts({
-      productPrice: product.price,
+      productPrice: subtotal,
       shippingCost,
       applyGatewaySurcharge: applySurcharge,
     });
 
-    const buyer = await prisma.user.findUnique({
-      where: { id: buyerId },
-      select: { email: true, dni: true },
-    });
-
     const createdTx = await prisma.$transaction(async (tx) => {
+      if (product.type === 'PRODUCTO') {
+        const stockReservation = await tx.product.updateMany({
+          where: {
+            id: product.id,
+            status: 'DISPONIBLE',
+            stock: { gte: safeQuantity },
+          },
+          data: {
+            stock: { decrement: safeQuantity },
+          },
+        });
+
+        if (stockReservation.count === 0) {
+          throw new Error('INSUFFICIENT_STOCK');
+        }
+
+        const refreshed = await tx.product.findUnique({
+          where: { id: product.id },
+          select: { stock: true },
+        });
+        if (refreshed && refreshed.stock <= 0) {
+          await tx.product.update({
+            where: { id: product.id },
+            data: { status: 'PAUSADO' },
+          });
+        }
+      }
+
       const newTx = await tx.transaction.create({
         data: {
           buyerId,
@@ -247,21 +351,12 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
         });
       }
 
-      if (product.type === 'PRODUCTO') {
-        const nextStock = product.stock - 1;
-        await tx.product.update({
-          where: { id: product.id },
-          data: {
-            stock: nextStock,
-            status: nextStock > 0 ? 'DISPONIBLE' : 'PAUSADO',
-          },
-        });
-      }
-
       return newTx;
     });
 
-    reservedStock = product.type === 'PRODUCTO';
+    if (product.type === 'PRODUCTO') {
+      reservedQuantity = safeQuantity;
+    }
 
     const sellerAccessToken = decryptSecret(product.store.mpAccessToken);
     const sellerMpClient = new MercadoPagoConfig({
@@ -273,11 +368,13 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
     const mpPayment = new Payment(sellerMpClient);
 
     const payerEmail = brickFormData.payer?.email || buyer?.email || 'comprador@missionvende.com.ar';
+    const itemLabel = safeQuantity > 1 ? `${safeQuantity}x ${product.title}` : product.title;
+
     const mpResult = await mpPayment.create({
       body: {
         transaction_amount: round2(amounts.buyerTotal),
         application_fee: round2(amounts.applicationFee),
-        description: `${product.title} — Mission Vende`,
+        description: `${itemLabel} — Mission Vende`,
         external_reference: createdTx.id,
         payment_method_id: brickFormData.payment_method_id,
         ...(brickFormData.token ? { token: brickFormData.token } : {}),
@@ -361,6 +458,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
         status: 'approved',
         mpStatus,
         mpStatusDetail: mpResult.status_detail || null,
+        quantity: safeQuantity,
         transaction: updatedTx,
         breakdown: amounts,
       });
@@ -379,6 +477,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
         status: 'pending',
         mpStatus,
         mpStatusDetail: mpResult.status_detail || null,
+        quantity: safeQuantity,
         transaction: createdTx,
         breakdown: amounts,
       });
@@ -399,10 +498,10 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
           },
         },
       });
-      if (reservedStock) {
+      if (reservedQuantity > 0) {
         await tx.product.update({
           where: { id: product.id },
-          data: { stock: { increment: 1 }, status: 'DISPONIBLE' },
+          data: { stock: { increment: reservedQuantity }, status: 'DISPONIBLE' },
         });
       }
     });
@@ -413,18 +512,24 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       mpStatusDetail: mpResult.status_detail || 'Pago rechazado por la entidad emisora.',
     });
   } catch (error: any) {
-    console.error('❌ [PaymentController]: Error procesando Brick:', error?.cause || error);
-    if (reservedStock) {
+    if (error?.message === 'INSUFFICIENT_STOCK') {
+      res.status(409).json({
+        error: 'El stock disponible cambió mientras procesábamos tu compra. Actualizá la cantidad.',
+      });
+      return;
+    }
+
+    console.error('❌ [PaymentController]: Error procesando Brick:', error?.cause || error?.message);
+    if (reservedQuantity > 0) {
       await prisma.product
         .update({
-          where: { id: productId },
-          data: { stock: { increment: 1 }, status: 'DISPONIBLE' },
+          where: { id: String(productId) },
+          data: { stock: { increment: reservedQuantity }, status: 'DISPONIBLE' },
         })
         .catch(() => {});
     }
     res.status(502).json({
       error: 'Error al procesar el pago con Mercado Pago.',
-      details: error?.message || 'Fallo de comunicación con pasarela.',
     });
   }
 };

@@ -19,6 +19,14 @@ const normalizeArgentinePhone = (rawPhone: string): string | null => {
   return `+54${digits}`;
 };
 
+const sanitizeHttpUrlList = (raw: unknown, maxItems = 20): string[] => {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter((url) => /^https?:\/\/.+/i.test(url))
+    .slice(0, maxItems);
+};
+
 export const getMe = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
@@ -38,6 +46,7 @@ export const getMe = async (req: AuthRequest, res: Response) => {
         createdAt: true,
         addresses: {
           orderBy: { createdAt: 'desc' },
+          take: 10,
           select: {
             id: true,
             street: true,
@@ -151,12 +160,13 @@ export const completeOnboardingProfile = async (req: AuthRequest, res: Response)
         savedAddress = await tx.address.create({
           data: {
             userId,
-            street: String(street).trim(),
-            number: number ? String(number).trim() : null,
-            zipCode: zipCode ? String(zipCode).trim() : null,
-            city: city && String(city).trim() ? String(city).trim() : 'Posadas',
-            province: province && String(province).trim() ? String(province).trim() : 'Misiones',
-            reference: reference ? String(reference).trim() : null,
+            street: String(street).trim().slice(0, 140),
+            number: number ? String(number).trim().slice(0, 20) : null,
+            zipCode: zipCode ? String(zipCode).trim().slice(0, 20) : null,
+            city: city && String(city).trim() ? String(city).trim().slice(0, 80) : 'Posadas',
+            province:
+              province && String(province).trim() ? String(province).trim().slice(0, 80) : 'Misiones',
+            reference: reference ? String(reference).trim().slice(0, 300) : null,
             latitude: validCoords ? latNum : null,
             longitude: validCoords ? lngNum : null,
           },
@@ -219,7 +229,14 @@ export const updateMyAvatar = async (req: AuthRequest, res: Response) => {
       const updated = await prisma.user.update({
         where: { id: userId },
         data: { avatarUrl: cleaned },
-        select: { id: true, email: true, name: true, avatarUrl: true, role: true, isEmailVerified: true },
+        select: {
+          id: true,
+          email: true,
+          name: true,
+          avatarUrl: true,
+          role: true,
+          isEmailVerified: true,
+        },
       });
       return res.json({ message: 'Foto de perfil actualizada.', user: updated });
     }
@@ -227,7 +244,14 @@ export const updateMyAvatar = async (req: AuthRequest, res: Response) => {
     const updated = await prisma.user.update({
       where: { id: userId },
       data: { avatarUrl: null },
-      select: { id: true, email: true, name: true, avatarUrl: true, role: true, isEmailVerified: true },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        avatarUrl: true,
+        role: true,
+        isEmailVerified: true,
+      },
     });
 
     return res.json({ message: 'Foto de perfil eliminada.', user: updated });
@@ -317,14 +341,14 @@ export const getDashboard = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    res.json({
+    return res.json({
       metrics: { retained, released },
       orders: { purchases, sales },
       notifications: { pendingQuestions, answersReceived, pendingReviews },
     });
   } catch (error) {
     console.error('Error en dashboard:', error);
-    res.status(500).json({ error: 'Error al cargar el panel.' });
+    return res.status(500).json({ error: 'Error al cargar el panel.' });
   }
 };
 
@@ -334,101 +358,270 @@ export const getUserProfile = async (req: AuthRequest, res: Response) => {
     const profile = await prisma.professionalProfile.findUnique({
       where: { userId },
     });
-    res.json(profile || null);
+    return res.json(profile || null);
   } catch (error) {
     console.error('Error fetching user profile:', error);
-    res.status(500).json({ error: 'Error al cargar perfil.' });
+    return res.status(500).json({ error: 'Error al cargar perfil.' });
   }
 };
 
 export const updateUserProfile = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
+
     const { profession, biography, experienceYears, education, portfolioImages, certifications } =
       req.body;
+
+    const cleanProfession =
+      typeof profession === 'string' && profession.trim()
+        ? profession.trim().slice(0, 120)
+        : null;
+    const cleanBiography =
+      typeof biography === 'string' && biography.trim() ? biography.trim().slice(0, 2000) : null;
+    const cleanEducation =
+      typeof education === 'string' && education.trim() ? education.trim().slice(0, 200) : null;
+
+    let cleanExperience: number | null = null;
+    if (experienceYears !== undefined && experienceYears !== null && experienceYears !== '') {
+      const parsed = Number(experienceYears);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 80) {
+        cleanExperience = Math.floor(parsed);
+      }
+    }
+
+    const cleanPortfolio = sanitizeHttpUrlList(portfolioImages, 20);
+    const cleanCertifications = sanitizeHttpUrlList(certifications, 15);
 
     const profile = await prisma.professionalProfile.upsert({
       where: { userId },
       update: {
-        profession,
-        biography,
-        experienceYears: experienceYears ? Number(experienceYears) : null,
-        education,
-        portfolioImages: portfolioImages || [],
-        certifications: certifications || [],
+        profession: cleanProfession,
+        biography: cleanBiography,
+        experienceYears: cleanExperience,
+        education: cleanEducation,
+        portfolioImages: cleanPortfolio,
+        certifications: cleanCertifications,
       },
       create: {
-        userId: userId!,
-        profession,
-        biography,
-        experienceYears: experienceYears ? Number(experienceYears) : null,
-        education,
-        portfolioImages: portfolioImages || [],
-        certifications: certifications || [],
+        userId,
+        profession: cleanProfession,
+        biography: cleanBiography,
+        experienceYears: cleanExperience,
+        education: cleanEducation,
+        portfolioImages: cleanPortfolio,
+        certifications: cleanCertifications,
       },
     });
 
-    res.json(profile);
+    return res.json(profile);
   } catch (error) {
     console.error('Error saving profile:', error);
-    res.status(500).json({ error: 'Error al guardar perfil.' });
+    return res.status(500).json({ error: 'Error al guardar perfil.' });
   }
 };
 
+// Task 64B.3: Perfil público agrupado por tienda con métricas individuales y cero PII privada
 export const getPublicProfile = async (req: Request, res: Response) => {
   try {
-    const { userId } = req.params;
+    const userId = String(req.params.userId || '').trim();
+    if (!userId) return res.status(400).json({ error: 'Identificador de usuario inválido.' });
 
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        name: true,
-        avatarUrl: true,
-        ratingAverage: true,
-        totalReviews: true,
-        createdAt: true,
-        professionalProfile: true,
-        reviewsReceived: {
-          take: 25,
-          include: { reviewer: { select: { name: true, avatarUrl: true } } },
-          orderBy: { createdAt: 'desc' },
-        },
-        stores: {
-          select: {
-            id: true,
-            name: true,
-            description: true,
-            logoUrl: true,
-            type: true,
-            isMerchantVerified: true,
-            ratingAverage: true,
-            totalReviews: true,
-            totalSales: true,
-            createdAt: true,
-            products: {
-              where: { status: 'DISPONIBLE' },
-              take: 40,
-              select: {
-                id: true,
-                title: true,
-                price: true,
-                currency: true,
-                type: true,
-                images: true,
-                category: { select: { name: true } },
+    const [user, completedTransactions, storeLinkedReviews] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id: userId },
+        select: {
+          id: true,
+          name: true,
+          avatarUrl: true,
+          ratingAverage: true,
+          totalReviews: true,
+          createdAt: true,
+          professionalProfile: {
+            select: {
+              profession: true,
+              biography: true,
+              experienceYears: true,
+              education: true,
+              portfolioImages: true,
+              certifications: true,
+            },
+          },
+          reviewsReceived: {
+            take: 25,
+            orderBy: { createdAt: 'desc' },
+            select: {
+              id: true,
+              rating: true,
+              comment: true,
+              createdAt: true,
+              reviewer: { select: { name: true, avatarUrl: true } },
+              transaction: {
+                select: {
+                  product: {
+                    select: {
+                      storeId: true,
+                      store: { select: { name: true } },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          stores: {
+            orderBy: { createdAt: 'asc' },
+            select: {
+              id: true,
+              name: true,
+              description: true,
+              logoUrl: true,
+              type: true,
+              isMerchantVerified: true,
+              ratingAverage: true,
+              totalReviews: true,
+              totalSales: true,
+              createdAt: true,
+              address: {
+                select: {
+                  city: true,
+                  province: true,
+                },
+              },
+              products: {
+                where: { status: 'DISPONIBLE', stock: { gt: 0 } },
+                orderBy: { createdAt: 'desc' },
+                take: 40,
+                select: {
+                  id: true,
+                  title: true,
+                  description: true,
+                  price: true,
+                  currency: true,
+                  type: true,
+                  status: true,
+                  images: true,
+                  condition: true,
+                  brand: true,
+                  model: true,
+                  year: true,
+                  mileage: true,
+                  createdAt: true,
+                  category: { select: { id: true, name: true, slug: true } },
+                },
               },
             },
           },
         },
-      },
-    });
+      }),
+      prisma.transaction.findMany({
+        where: {
+          sellerId: userId,
+          state: 'FUNDS_RELEASED',
+          productId: { not: null },
+        },
+        take: 500,
+        select: {
+          product: {
+            select: {
+              storeId: true,
+              type: true,
+            },
+          },
+        },
+      }),
+      prisma.review.findMany({
+        where: { reviewedId: userId },
+        take: 250,
+        select: {
+          rating: true,
+          transaction: {
+            select: {
+              product: {
+                select: {
+                  storeId: true,
+                },
+              },
+            },
+          },
+        },
+      }),
+    ]);
 
     if (!user) return res.status(404).json({ error: 'Usuario no encontrado.' });
-    res.json(user);
+
+    // Agregación de ventas/servicios concretados por tienda
+    const salesByStore = new Map<string, { products: number; services: number; total: number }>();
+    for (const tx of completedTransactions) {
+      const sId = tx.product?.storeId;
+      if (!sId) continue;
+      const entry = salesByStore.get(sId) || { products: 0, services: 0, total: 0 };
+      if (tx.product?.type === 'SERVICIO') {
+        entry.services += 1;
+      } else {
+        entry.products += 1;
+      }
+      entry.total += 1;
+      salesByStore.set(sId, entry);
+    }
+
+    // Agregación de reseñas y promedio por tienda
+    const reviewsByStore = new Map<string, { sum: number; count: number }>();
+    for (const rev of storeLinkedReviews) {
+      const sId = rev.transaction?.product?.storeId;
+      if (!sId) continue;
+      const entry = reviewsByStore.get(sId) || { sum: 0, count: 0 };
+      entry.sum += rev.rating;
+      entry.count += 1;
+      reviewsByStore.set(sId, entry);
+    }
+
+    const enrichedStores = user.stores.map((store) => {
+      const txStats = salesByStore.get(store.id) || { products: 0, services: 0, total: 0 };
+      const revStats = reviewsByStore.get(store.id) || { sum: 0, count: 0 };
+
+      const effectiveTotalReviews = Math.max(store.totalReviews || 0, revStats.count);
+      const effectiveRatingAverage =
+        revStats.count > 0
+          ? Math.round((revStats.sum / revStats.count) * 10) / 10
+          : Number(store.ratingAverage || 0);
+      const effectiveTotalSales = Math.max(store.totalSales || 0, txStats.total);
+      const completedProductSales =
+        store.type === 'SERVICE_PROFESSIONAL'
+          ? txStats.products
+          : Math.max(txStats.products, effectiveTotalSales - txStats.services);
+      const completedServicesCount =
+        store.type === 'SERVICE_PROFESSIONAL'
+          ? Math.max(txStats.services, effectiveTotalSales)
+          : txStats.services;
+
+      return {
+        ...store,
+        effectiveRatingAverage,
+        effectiveTotalReviews,
+        effectiveTotalSales,
+        completedProductSales,
+        completedServicesCount,
+        activeListingsCount: store.products.length,
+        products: store.products.map((prod) => ({
+          ...prod,
+          store: {
+            id: store.id,
+            name: store.name,
+            logoUrl: store.logoUrl,
+            type: store.type,
+          },
+        })),
+      };
+    });
+
+    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    return res.json({
+      ...user,
+      stores: enrichedStores,
+    });
   } catch (error) {
     console.error('Error fetching public profile:', error);
-    res.status(500).json({ error: 'Error al cargar perfil público.' });
+    return res.status(500).json({ error: 'Error al cargar perfil público.' });
   }
 };
 
@@ -439,10 +632,20 @@ export const getMyNeeds = async (req: AuthRequest, res: Response) => {
       where: { userId },
       take: 50,
       orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        userId: true,
+        title: true,
+        description: true,
+        estimatedBudget: true,
+        status: true,
+        createdAt: true,
+        updatedAt: true,
+      },
     });
-    res.json(needs);
+    return res.json(needs);
   } catch (error) {
     console.error('Error fetching my needs:', error);
-    res.status(500).json({ error: 'Error al cargar pedidos del Mercado Inverso.' });
+    return res.status(500).json({ error: 'Error al cargar pedidos del Mercado Inverso.' });
   }
 };
