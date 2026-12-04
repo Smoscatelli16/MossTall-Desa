@@ -4,12 +4,11 @@ import {
   getMe,
   completeOnboardingProfile,
   updateMyAvatar,
-  getDashboard,
   getUserProfile,
   updateUserProfile,
   getPublicProfile,
-  getMyNeeds,
 } from '../controllers/users/userProfileController';
+import { getDashboard, getMyNeeds } from '../controllers/users/dashboardController';
 import {
   getBankingDetails,
   updateBankingDetails,

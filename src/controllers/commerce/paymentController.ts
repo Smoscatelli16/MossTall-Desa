@@ -7,66 +7,13 @@ import { AuthRequest } from '../../middlewares/authMiddleware';
 import { calculateCheckoutAmounts, round2 } from '../../utils/checkoutCalculator';
 import { decryptSecret } from '../../utils/tokenCrypto';
 import { createOrder } from '../../services/neoMandadosService';
-
-const BASE_FEE = 1500;
-const PER_KM_RATE = 350;
-const MIN_SHIPPING_COST = 2000;
-const ROUTE_MULTIPLIER = 1.3;
-const MAX_QUANTITY_PER_ORDER = 20;
-
-const parseValidatedQuantity = (
-  rawQuantity: unknown,
-  productType: string,
-  availableStock: number
-): { quantity: number; error?: string } => {
-  if (productType !== 'PRODUCTO') {
-    return { quantity: 1 };
-  }
-
-  if (rawQuantity === undefined || rawQuantity === null || rawQuantity === '') {
-    return { quantity: 1 };
-  }
-
-  const numeric = Number(rawQuantity);
-  if (!Number.isInteger(numeric) || numeric < 1) {
-    return { quantity: 1, error: 'La cantidad debe ser un número entero mayor o igual a 1.' };
-  }
-
-  const maxAllowed = Math.min(Math.max(availableStock, 0), MAX_QUANTITY_PER_ORDER);
-  if (maxAllowed < 1) {
-    return { quantity: 1, error: 'El producto ya no tiene stock disponible.' };
-  }
-
-  if (numeric > maxAllowed) {
-    return {
-      quantity: maxAllowed,
-      error: `Solo podés comprar hasta ${maxAllowed} ${maxAllowed === 1 ? 'unidad' : 'unidades'} en esta operación.`,
-    };
-  }
-
-  return { quantity: numeric };
-};
-
-const calculateHaversineShipping = (
-  lat1: number,
-  lon1: number,
-  lat2: number,
-  lon2: number
-): { distanceKm: number; shippingCost: number } => {
-  const R = 6371;
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-      Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLon / 2) *
-      Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  const distanceKm = Math.round(R * c * ROUTE_MULTIPLIER * 100) / 100;
-  const shippingCost = Math.max(MIN_SHIPPING_COST, Math.round(BASE_FEE + distanceKm * PER_KM_RATE));
-  return { distanceKm, shippingCost };
-};
+import { MAX_QUANTITY_PER_ORDER, parseOrderQuantity } from '../../utils/orderQuantity';
+import {
+  calculateHaversineShipping,
+  validateProductDeliveryMode,
+} from '../../utils/shippingCalculator';
+import { reserveProductStockAtomic, restoreProductStock } from '../../services/stockService';
+import { buildTransactionFinancialData } from '../../utils/transactionState';
 
 export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -110,7 +57,7 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
       return;
     }
 
-    const qtyCheck = parseValidatedQuantity(quantity, product.type, product.stock);
+    const qtyCheck = parseOrderQuantity(quantity, product.type, product.stock);
     if (qtyCheck.error) {
       res.status(400).json({ error: qtyCheck.error });
       return;
@@ -131,7 +78,8 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
       quantity: qtyCheck.quantity,
       unitPrice: product.price,
       subtotal,
-      maxQuantity: product.type === 'PRODUCTO' ? Math.min(product.stock, MAX_QUANTITY_PER_ORDER) : 1,
+      maxQuantity:
+        product.type === 'PRODUCTO' ? Math.min(product.stock, MAX_QUANTITY_PER_ORDER) : 1,
       isMpSplitEnabled: Boolean(product.store.mpCollectorId && product.store.mpAccessToken),
       breakdown,
     });
@@ -211,22 +159,21 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    const qtyCheck = parseValidatedQuantity(quantity, product.type, product.stock);
+    const qtyCheck = parseOrderQuantity(quantity, product.type, product.stock);
     if (qtyCheck.error) {
       res.status(400).json({ error: qtyCheck.error });
       return;
     }
     const safeQuantity = qtyCheck.quantity;
 
-    if (product.type === 'PRODUCTO') {
-      if (product.deliveryMode === 'PICKUP_ONLY' && deliveryType === 'DELIVERY') {
-        res.status(400).json({ error: 'Este artículo solo permite retiro en local.' });
-        return;
-      }
-      if (product.deliveryMode === 'DELIVERY_ONLY' && deliveryType !== 'DELIVERY') {
-        res.status(400).json({ error: 'Este artículo solo permite envío a domicilio.' });
-        return;
-      }
+    const deliveryError = validateProductDeliveryMode(
+      product.type,
+      product.deliveryMode,
+      deliveryType
+    );
+    if (deliveryError) {
+      res.status(400).json({ error: deliveryError });
+      return;
     }
 
     if (!product.store.mpCollectorId || !product.store.mpAccessToken) {
@@ -278,7 +225,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
 
     const subtotal = round2(product.price * safeQuantity);
     const applySurcharge = brickFormData.payment_method_id !== 'account_money';
-    const amounts = calculateCheckoutAmounts({
+    const { amounts, prismaData } = buildTransactionFinancialData({
       productPrice: subtotal,
       shippingCost,
       applyGatewaySurcharge: applySurcharge,
@@ -286,31 +233,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
 
     const createdTx = await prisma.$transaction(async (tx) => {
       if (product.type === 'PRODUCTO') {
-        const stockReservation = await tx.product.updateMany({
-          where: {
-            id: product.id,
-            status: 'DISPONIBLE',
-            stock: { gte: safeQuantity },
-          },
-          data: {
-            stock: { decrement: safeQuantity },
-          },
-        });
-
-        if (stockReservation.count === 0) {
-          throw new Error('INSUFFICIENT_STOCK');
-        }
-
-        const refreshed = await tx.product.findUnique({
-          where: { id: product.id },
-          select: { stock: true },
-        });
-        if (refreshed && refreshed.stock <= 0) {
-          await tx.product.update({
-            where: { id: product.id },
-            data: { status: 'PAUSADO' },
-          });
-        }
+        await reserveProductStockAtomic(tx, product.id, safeQuantity);
       }
 
       const newTx = await tx.transaction.create({
@@ -320,15 +243,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
           productId: product.id,
           paymentGateway: 'MERCADO_PAGO',
           state: 'PENDING',
-          amount: new Prisma.Decimal(amounts.buyerTotal),
-          grossAmount: new Prisma.Decimal(amounts.buyerTotal),
-          targetNetAmount: new Prisma.Decimal(amounts.productPrice),
-          platformFee: new Prisma.Decimal(amounts.applicationFee),
-          netPlatformFeeAmount: new Prisma.Decimal(amounts.sellerCommission),
-          taxFeeAmount: new Prisma.Decimal(amounts.buyerServiceTax),
-          gatewayFeeAmount: new Prisma.Decimal(amounts.gatewayFinancialFee),
-          sellerPayout: new Prisma.Decimal(amounts.sellerNetPayout),
-          sellerFinalAmount: new Prisma.Decimal(amounts.sellerNetPayout),
+          ...prismaData,
           history: {
             create: {
               newState: 'PENDING',
@@ -450,7 +365,9 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
                 });
               }
             })
-            .catch((e) => console.error('⚠️ Error silencioso despachando Neo Mandados post-Brick:', e));
+            .catch((e) =>
+              console.error('⚠️ Error silencioso despachando Neo Mandados post-Brick:', e)
+            );
         }
       }
 
@@ -499,10 +416,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
         },
       });
       if (reservedQuantity > 0) {
-        await tx.product.update({
-          where: { id: product.id },
-          data: { stock: { increment: reservedQuantity }, status: 'DISPONIBLE' },
-        });
+        await restoreProductStock(product.id, reservedQuantity, tx);
       }
     });
 
@@ -521,12 +435,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
 
     console.error('❌ [PaymentController]: Error procesando Brick:', error?.cause || error?.message);
     if (reservedQuantity > 0) {
-      await prisma.product
-        .update({
-          where: { id: String(productId) },
-          data: { stock: { increment: reservedQuantity }, status: 'DISPONIBLE' },
-        })
-        .catch(() => {});
+      await restoreProductStock(String(productId), reservedQuantity).catch(() => {});
     }
     res.status(502).json({
       error: 'Error al procesar el pago con Mercado Pago.',

@@ -1,16 +1,15 @@
 // src/routes/productRoutes.ts
 import { Router } from 'express';
+import { getCategories } from '../controllers/stores/categoryController';
 import {
-  getCategories,
   getPublicProducts,
   getProductDetail,
   getUserInventory,
   createProduct,
   deleteProduct,
   updateProduct,
-  askQuestion,
-  answerQuestion,
 } from '../controllers/stores/productController';
+import { askQuestion, answerQuestion } from '../controllers/stores/questionController';
 import { authMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();

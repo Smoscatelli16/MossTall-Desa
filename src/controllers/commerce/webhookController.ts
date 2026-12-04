@@ -6,6 +6,7 @@ import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
 import { decryptSecret } from '../../utils/tokenCrypto';
 import { createOrder } from '../../services/neoMandadosService';
+import { validateStateTransition } from '../../utils/transactionState';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || '';
@@ -34,15 +35,25 @@ const verifyMercadoPagoSignature = (req: Request, dataId: string): boolean => {
   const expected = crypto.createHmac('sha256', WEBHOOK_SECRET).update(manifest).digest('hex');
 
   try {
-    return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(v1, 'hex'));
+    const expectedBuf = Buffer.from(expected, 'hex');
+    const receivedBuf = Buffer.from(v1, 'hex');
+    if (expectedBuf.length !== receivedBuf.length) return false;
+    return crypto.timingSafeEqual(expectedBuf, receivedBuf);
   } catch {
     return false;
   }
 };
 
 export const handleMercadoPagoWebhook = async (req: Request, res: Response): Promise<void> => {
+  let body: any;
   try {
-    const body = Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString('utf8')) : req.body;
+    body = Buffer.isBuffer(req.body) ? JSON.parse(req.body.toString('utf8')) : req.body;
+  } catch {
+    res.status(400).send('Invalid Payload');
+    return;
+  }
+
+  try {
     const topic = body?.type || body?.topic;
     const dataId = String(body?.data?.id || req.query['data.id'] || req.query.id || '').trim();
 
@@ -71,7 +82,17 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
     if (!paymentInfo) {
       const candidateTx = await prisma.transaction.findFirst({
         where: { mercadoPagoId: dataId },
-        include: { product: { include: { store: true } } },
+        select: {
+          product: {
+            select: {
+              store: {
+                select: {
+                  mpAccessToken: true,
+                },
+              },
+            },
+          },
+        },
       });
 
       if (candidateTx?.product?.store?.mpAccessToken) {
@@ -90,11 +111,33 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
 
     const existingTx = await prisma.transaction.findUnique({
       where: { id: transactionId },
-      include: {
-        buyer: true,
-        seller: true,
+      select: {
+        id: true,
+        state: true,
+        amount: true,
+        buyer: { select: { email: true } },
+        seller: { select: { email: true } },
         shipment: {
-          include: { originAddress: true, destinationAddress: true },
+          select: {
+            id: true,
+            trackingNumber: true,
+            originAddress: {
+              select: {
+                street: true,
+                number: true,
+                latitude: true,
+                longitude: true,
+              },
+            },
+            destinationAddress: {
+              select: {
+                street: true,
+                number: true,
+                latitude: true,
+                longitude: true,
+              },
+            },
+          },
         },
       },
     });
@@ -113,26 +156,24 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       return;
     }
 
-    if (existingTx.state !== 'PENDING') {
+    if (!validateStateTransition(existingTx.state, 'PAID_HELD')) {
       res.status(200).send('OK');
       return;
     }
 
-    await prisma.$transaction(async (tx) => {
-      await tx.transaction.update({
-        where: { id: existingTx.id },
-        data: {
-          state: 'PAID_HELD',
-          mercadoPagoId: dataId,
-          history: {
-            create: {
-              oldState: existingTx.state,
-              newState: 'PAID_HELD',
-              actorId: `WEBHOOK_MP_${dataId}`,
-            },
+    await prisma.transaction.update({
+      where: { id: existingTx.id },
+      data: {
+        state: 'PAID_HELD',
+        mercadoPagoId: dataId,
+        history: {
+          create: {
+            oldState: existingTx.state,
+            newState: 'PAID_HELD',
+            actorId: `WEBHOOK_MP_${dataId}`,
           },
         },
-      });
+      },
     });
 
     if (
@@ -197,3 +238,6 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
     res.status(500).send('Error interno');
   }
 };
+
+// Alias para compatibilidad con transactionRoutes.ts (POST /api/transactions/webhook)
+export const handlePaymentWebhook = handleMercadoPagoWebhook;

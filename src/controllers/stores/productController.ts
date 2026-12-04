@@ -3,7 +3,8 @@ import { Request, Response } from 'express';
 import { DeliveryMode, ListingType, Prisma, ProductCondition } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
-import { MASTER_CATEGORY_SLUGS } from '../../services/categorySeedService';
+import { resolveCategoryBranchIds } from './categoryController';
+import { normalizeSearchText, scoreFuzzyTermAgainstWords } from '../../utils/fuzzySearch';
 
 const ALLOWED_CURRENCIES = ['ARS', 'USD'] as const;
 type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];
@@ -13,20 +14,13 @@ const ALLOWED_LISTING_TYPES: ListingType[] = ['PRODUCTO', 'SERVICIO', 'INFOPRODU
 const ALLOWED_CONDITIONS: ProductCondition[] = ['NUEVO', 'USADO', 'REACONDICIONADO'];
 
 const normalizeCurrency = (rawCurrency: unknown): ProductCurrency | null => {
-  if (rawCurrency === undefined || rawCurrency === null || rawCurrency === '') {
-    return 'ARS';
-  }
+  if (rawCurrency === undefined || rawCurrency === null || rawCurrency === '') return 'ARS';
   const upper = String(rawCurrency).trim().toUpperCase();
-  if (upper === 'ARS' || upper === 'USD') {
-    return upper;
-  }
-  return null;
+  return upper === 'ARS' || upper === 'USD' ? upper : null;
 };
 
 const normalizeDeliveryMode = (rawMode: unknown): DeliveryMode | null => {
-  if (rawMode === undefined || rawMode === null || rawMode === '') {
-    return 'BOTH';
-  }
+  if (rawMode === undefined || rawMode === null || rawMode === '') return 'BOTH';
   const upper = String(rawMode).trim().toUpperCase() as DeliveryMode;
   return ALLOWED_DELIVERY_MODES.includes(upper) ? upper : null;
 };
@@ -43,215 +37,6 @@ const normalizeImagesArray = (rawImages: unknown): string[] => {
     .map((item) => (typeof item === 'string' ? item.trim() : ''))
     .filter((url) => /^https?:\/\/.+/i.test(url))
     .slice(0, 12);
-};
-
-// --- UTILIDADES DE BÚSQUEDA TOLERANTE A ERRORES DE TIPEO (Task 64B.4) ---
-
-const normalizeSearchText = (value: string): string =>
-  value
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-
-const phoneticNormalize = (token: string): string =>
-  normalizeSearchText(token)
-    .replace(/ph/g, 'f')
-    .replace(/qu/g, 'k')
-    .replace(/c(?=[ei])/g, 's')
-    .replace(/z/g, 's')
-    .replace(/v/g, 'b')
-    .replace(/y/g, 'i')
-    .replace(/ll/g, 'i')
-    .replace(/w/g, 'u')
-    .replace(/k/g, 'c')
-    .replace(/h/g, '')
-    .replace(/(.)\1+/g, '$1');
-
-const buildTrigrams = (value: string): Set<string> => {
-  const padded = `  ${value} `;
-  const set = new Set<string>();
-  for (let i = 0; i <= padded.length - 3; i++) {
-    set.add(padded.slice(i, i + 3));
-  }
-  return set;
-};
-
-const trigramSimilarity = (a: string, b: string): number => {
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  const setA = buildTrigrams(a);
-  const setB = buildTrigrams(b);
-  let intersection = 0;
-  for (const tri of setA) {
-    if (setB.has(tri)) intersection++;
-  }
-  const union = setA.size + setB.size - intersection;
-  return union > 0 ? intersection / union : 0;
-};
-
-const boundedLevenshtein = (a: string, b: string, maxDist = 2): number => {
-  if (a === b) return 0;
-  if (Math.abs(a.length - b.length) > maxDist) return maxDist + 1;
-
-  const dp = new Array<number>(b.length + 1);
-  for (let j = 0; j <= b.length; j++) dp[j] = j;
-
-  for (let i = 1; i <= a.length; i++) {
-    let prevDiag = dp[0];
-    dp[0] = i;
-    let rowMin = dp[0];
-
-    for (let j = 1; j <= b.length; j++) {
-      const temp = dp[j];
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prevDiag + cost);
-      prevDiag = temp;
-      if (dp[j] < rowMin) rowMin = dp[j];
-    }
-
-    if (rowMin > maxDist) return maxDist + 1;
-  }
-
-  return dp[b.length];
-};
-
-const scoreFuzzyTermAgainstWords = (term: string, candidateWords: string[]): number => {
-  const normTerm = normalizeSearchText(term);
-  if (!normTerm) return 0;
-  const phonTerm = phoneticNormalize(normTerm);
-
-  let best = 0;
-  for (const rawWord of candidateWords) {
-    if (!rawWord) continue;
-    if (rawWord === normTerm) return 1;
-    if (rawWord.includes(normTerm) || (normTerm.length >= 4 && normTerm.includes(rawWord))) {
-      best = Math.max(best, 0.92);
-      continue;
-    }
-
-    const phonWord = phoneticNormalize(rawWord);
-    if (phonTerm.length >= 3 && phonWord === phonTerm) {
-      best = Math.max(best, 0.94);
-      continue;
-    }
-    if (phonTerm.length >= 4 && phonWord.includes(phonTerm)) {
-      best = Math.max(best, 0.85);
-      continue;
-    }
-
-    const maxAllowedDist = normTerm.length >= 6 ? 2 : 1;
-    const rawDist = boundedLevenshtein(normTerm, rawWord, maxAllowedDist);
-    if (rawDist <= maxAllowedDist) {
-      best = Math.max(best, rawDist === 1 ? 0.82 : 0.72);
-    } else if (phonTerm.length >= 3) {
-      const phonDist = boundedLevenshtein(phonTerm, phonWord, maxAllowedDist);
-      if (phonDist <= maxAllowedDist) {
-        best = Math.max(best, phonDist === 1 ? 0.8 : 0.7);
-      }
-    }
-
-    if (normTerm.length >= 4) {
-      const triRaw = trigramSimilarity(normTerm, rawWord);
-      const triPhon = trigramSimilarity(phonTerm, phonWord);
-      const triScore = Math.max(triRaw, triPhon);
-      if (triScore >= 0.42) {
-        best = Math.max(best, triScore);
-      }
-    }
-  }
-
-  return best;
-};
-
-// Caché liviano en memoria (TTL 2 min) para evitar consultar todo el árbol en cada filtro por categoría
-let cachedCategoryGraph: {
-  expiresAt: number;
-  rows: Array<{ id: string; slug: string; parentId: string | null }>;
-} | null = null;
-
-const resolveCategoryBranchIds = async (categoryIdentifier: string): Promise<string[]> => {
-  const now = Date.now();
-  let allCategories: Array<{ id: string; slug: string; parentId: string | null }>;
-
-  if (cachedCategoryGraph && cachedCategoryGraph.expiresAt > now) {
-    allCategories = cachedCategoryGraph.rows;
-  } else {
-    allCategories = await prisma.category.findMany({
-      select: { id: true, slug: true, parentId: true },
-    });
-    cachedCategoryGraph = { expiresAt: now + 120_000, rows: allCategories };
-  }
-
-  const target = allCategories.find(
-    (c) => c.id === categoryIdentifier || c.slug === categoryIdentifier
-  );
-  if (!target) return [categoryIdentifier];
-
-  const childrenByParent = new Map<string, string[]>();
-  for (const cat of allCategories) {
-    if (!cat.parentId) continue;
-    const list = childrenByParent.get(cat.parentId) || [];
-    list.push(cat.id);
-    childrenByParent.set(cat.parentId, list);
-  }
-
-  const collected = new Set<string>([target.id]);
-  const queue = [target.id];
-
-  while (queue.length > 0) {
-    const currentId = queue.shift()!;
-    const children = childrenByParent.get(currentId) || [];
-    for (const childId of children) {
-      if (!collected.has(childId)) {
-        collected.add(childId);
-        queue.push(childId);
-      }
-    }
-  }
-
-  return Array.from(collected);
-};
-
-// --- CATEGORÍAS JERÁRQUICAS MULTINIVEL (GET /api/categories y GET /api/categories/tree) ---
-export const getCategories = async (req: Request, res: Response) => {
-  try {
-    const rawStoreType = String(req.query.storeType || '').trim().toUpperCase();
-    const storeTypeFilter = ALLOWED_LISTING_TYPES.includes(rawStoreType as ListingType)
-      ? (rawStoreType as ListingType)
-      : undefined;
-
-    const officialSlugs = Array.from(MASTER_CATEGORY_SLUGS);
-
-    const categories = await prisma.category.findMany({
-      where: {
-        parentId: null,
-        slug: { in: officialSlugs },
-        ...(storeTypeFilter ? { storeType: storeTypeFilter } : {}),
-      },
-      include: {
-        children: {
-          where: { slug: { in: officialSlugs } },
-          orderBy: { name: 'asc' },
-          include: {
-            children: {
-              where: { slug: { in: officialSlugs } },
-              orderBy: { name: 'asc' },
-            },
-          },
-        },
-      },
-      orderBy: { name: 'asc' },
-    });
-
-    res.setHeader('Cache-Control', 'public, max-age=120, stale-while-revalidate=300');
-    return res.status(200).json(categories);
-  } catch (error) {
-    console.error('Error al obtener categorías:', error);
-    return res.status(500).json({ error: 'Error interno al obtener categorías.' });
-  }
 };
 
 const PUBLIC_PRODUCT_INCLUDE = {
@@ -324,9 +109,7 @@ export const getPublicProducts = async (req: Request, res: Response) => {
         .split(',')
         .map((t) => t.trim().toUpperCase() as ListingType)
         .filter((t) => ALLOWED_LISTING_TYPES.includes(t));
-      if (parsedTypes.length > 0) {
-        baseWhere.type = { in: parsedTypes };
-      }
+      if (parsedTypes.length > 0) baseWhere.type = { in: parsedTypes };
     }
 
     if (currency) {
@@ -384,7 +167,8 @@ export const getPublicProducts = async (req: Request, res: Response) => {
     if (sort === 'oldest') orderBy = { createdAt: 'asc' };
 
     const rawPage = Number(page);
-    const currentPage = Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(Math.floor(rawPage), 500) : 1;
+    const currentPage =
+      Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(Math.floor(rawPage), 500) : 1;
     const take = 20;
     const skip = (currentPage - 1) * take;
 
@@ -415,7 +199,6 @@ export const getPublicProducts = async (req: Request, res: Response) => {
       prisma.product.count({ where: exactWhere }),
     ]);
 
-    // Respaldo tolerante a errores de tipeo (Task 64B.4) cuando hay búsqueda con pocos/cero resultados
     if (terms.length > 0 && exactTotal < 5) {
       const candidates = await prisma.product.findMany({
         where: baseWhere,
@@ -458,9 +241,7 @@ export const getPublicProducts = async (req: Request, res: Response) => {
         fuzzyScored.sort((a, b) => b.score - a.score);
         const matchedIds = fuzzyScored.map((item) => item.id);
         const fuzzyTotal = matchedIds.length;
-
-        const isExplicitSort =
-          sort === 'price_asc' || sort === 'price_desc' || sort === 'oldest';
+        const isExplicitSort = sort === 'price_asc' || sort === 'price_desc' || sort === 'oldest';
 
         if (isExplicitSort) {
           const sortedFuzzyProducts = await prisma.product.findMany({
@@ -502,12 +283,11 @@ export const getPublicProducts = async (req: Request, res: Response) => {
       }
     }
 
-    const totalPages = Math.ceil(exactTotal / take);
     return res.status(200).json({
       products: exactProducts,
       pagination: {
         currentPage,
-        totalPages,
+        totalPages: Math.ceil(exactTotal / take),
         totalItems: exactTotal,
       },
     });
@@ -602,16 +382,10 @@ export const getProductDetail = async (req: Request, res: Response) => {
 
     const [productSalesCount, storeSalesCount] = await Promise.all([
       prisma.transaction.count({
-        where: {
-          productId: product.id,
-          state: 'FUNDS_RELEASED',
-        },
+        where: { productId: product.id, state: 'FUNDS_RELEASED' },
       }),
       prisma.transaction.count({
-        where: {
-          sellerId: product.store.owner.id,
-          state: 'FUNDS_RELEASED',
-        },
+        where: { sellerId: product.store.owner.id, state: 'FUNDS_RELEASED' },
       }),
     ]);
 
@@ -677,9 +451,7 @@ export const getUserInventory = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
     const products = await prisma.product.findMany({
-      where: {
-        store: { ownerId: userId },
-      },
+      where: { store: { ownerId: userId } },
       take: 100,
       orderBy: { createdAt: 'desc' },
       include: { store: { select: { name: true, type: true, logoUrl: true } } },
@@ -733,12 +505,10 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
 
     const store = await prisma.store.findUnique({
       where: { id: String(storeId) },
+      select: { id: true, ownerId: true, type: true },
     });
 
-    if (!store) {
-      return res.status(404).json({ error: 'La tienda seleccionada no existe.' });
-    }
-
+    if (!store) return res.status(404).json({ error: 'La tienda seleccionada no existe.' });
     if (store.ownerId !== userId) {
       return res.status(403).json({ error: 'No tienes permisos para publicar en esta tienda.' });
     }
@@ -759,15 +529,10 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
         .json({ error: 'Los Creadores Digitales solo pueden publicar INFOPRODUCTOS.' });
     }
 
-    let finalPrice = 0;
-    if (price !== undefined && price !== null && price !== '') {
-      finalPrice = Number(price);
-    }
-
+    const finalPrice = price !== undefined && price !== null && price !== '' ? Number(price) : 0;
     if (!Number.isFinite(finalPrice) || finalPrice < 0) {
       return res.status(400).json({ error: 'El precio ingresado no es válido.' });
     }
-
     if (type === 'PRODUCTO' && finalPrice <= 0) {
       return res
         .status(400)
@@ -777,7 +542,6 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
     const parsedYear = year ? parseInt(String(year), 10) : null;
     const parsedMileage = mileage ? parseInt(String(mileage), 10) : null;
     const parsedStock = stock ? Math.max(1, parseInt(String(stock), 10) || 1) : 1;
-    const orderedImages = normalizeImagesArray(images);
 
     const newProduct = await prisma.product.create({
       data: {
@@ -786,7 +550,7 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
         price: finalPrice,
         currency: validCurrency,
         deliveryMode: type === 'PRODUCTO' ? validDeliveryMode : 'BOTH',
-        images: orderedImages,
+        images: normalizeImagesArray(images),
         storeId: store.id,
         categoryId: String(categoryId),
         type,
@@ -819,8 +583,9 @@ export const deleteProduct = async (req: AuthRequest, res: Response) => {
       include: { store: { select: { ownerId: true } } },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
-    if (product.store.ownerId !== userId)
+    if (product.store.ownerId !== userId) {
       return res.status(403).json({ error: 'No tienes permiso.' });
+    }
 
     const activeTransactions = await prisma.transaction.count({
       where: {
@@ -870,8 +635,9 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
       include: { store: { select: { ownerId: true } } },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
-    if (product.store.ownerId !== userId)
+    if (product.store.ownerId !== userId) {
       return res.status(403).json({ error: 'No tienes permiso.' });
+    }
 
     const updateData: Prisma.ProductUpdateInput = {};
 
@@ -883,9 +649,7 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
     }
     if (stock !== undefined) {
       const parsed = Number(stock);
-      if (Number.isFinite(parsed)) {
-        updateData.stock = Math.max(0, Math.floor(parsed));
-      }
+      if (Number.isFinite(parsed)) updateData.stock = Math.max(0, Math.floor(parsed));
     }
     if (title !== undefined && String(title).trim()) {
       updateData.title = String(title).trim().slice(0, 180);
@@ -921,14 +685,10 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
       updateData.deliveryMode = validDeliveryMode;
     }
 
-    if (images !== undefined) {
-      updateData.images = normalizeImagesArray(images);
-    }
-
+    if (images !== undefined) updateData.images = normalizeImagesArray(images);
     if (categoryId !== undefined && categoryId) {
       updateData.category = { connect: { id: String(categoryId) } };
     }
-
     if (condition !== undefined) updateData.condition = normalizeCondition(condition);
     if (brand !== undefined) updateData.brand = brand ? String(brand).trim().slice(0, 80) : null;
     if (model !== undefined) updateData.model = model ? String(model).trim().slice(0, 80) : null;
@@ -955,76 +715,5 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
   } catch (error) {
     console.error('Error actualizando producto:', error);
     return res.status(500).json({ error: 'Error al actualizar producto.' });
-  }
-};
-
-// --- MÓDULO DE PREGUNTAS Y RESPUESTAS (Q&A) ---
-
-export const askQuestion = async (req: AuthRequest, res: Response) => {
-  try {
-    const { id: productId } = req.params;
-    const { content } = req.body;
-    const askerId = req.userId;
-
-    if (!askerId) return res.status(401).json({ error: 'Debes iniciar sesión para preguntar.' });
-    if (!content || String(content).trim().length < 5)
-      return res.status(400).json({ error: 'La pregunta es muy corta.' });
-
-    const product = await prisma.product.findUnique({
-      where: { id: productId },
-      include: { store: { select: { ownerId: true } } },
-    });
-    if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
-    if (product.store.ownerId === askerId)
-      return res.status(400).json({ error: 'No puedes preguntarte a ti mismo.' });
-
-    const newQuestion = await prisma.question.create({
-      data: {
-        content: String(content).trim().slice(0, 800),
-        productId,
-        askerId,
-      },
-      include: { asker: { select: { name: true } } },
-    });
-
-    return res.status(201).json(newQuestion);
-  } catch (error) {
-    console.error('Error creando pregunta:', error);
-    return res.status(500).json({ error: 'Error al enviar la pregunta.' });
-  }
-};
-
-export const answerQuestion = async (req: AuthRequest, res: Response) => {
-  try {
-    const { id: questionId } = req.params;
-    const { answer } = req.body;
-    const userId = req.userId;
-
-    if (!answer || String(answer).trim().length < 2)
-      return res.status(400).json({ error: 'La respuesta es inválida.' });
-
-    const question = await prisma.question.findUnique({
-      where: { id: questionId },
-      include: { product: { include: { store: { select: { ownerId: true } } } } },
-    });
-
-    if (!question) return res.status(404).json({ error: 'Pregunta no encontrada.' });
-    if (question.product.store.ownerId !== userId)
-      return res.status(403).json({ error: 'Solo el dueño de la tienda puede responder.' });
-    if (question.answer) return res.status(400).json({ error: 'Esta pregunta ya fue respondida.' });
-
-    const updatedQuestion = await prisma.question.update({
-      where: { id: questionId },
-      data: {
-        answer: String(answer).trim().slice(0, 1200),
-        answeredAt: new Date(),
-        isReadByAsker: false,
-      },
-    });
-
-    return res.json(updatedQuestion);
-  } catch (error) {
-    console.error('Error respondiendo pregunta:', error);
-    return res.status(500).json({ error: 'Error al enviar la respuesta.' });
   }
 };

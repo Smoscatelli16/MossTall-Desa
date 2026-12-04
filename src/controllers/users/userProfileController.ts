@@ -2,6 +2,7 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
+import { fetchPublicProfileWithStoreMetrics } from '../../services/publicProfileService';
 
 const normalizeArgentinePhone = (rawPhone: string): string | null => {
   let digits = String(rawPhone || '').replace(/\D/g, '');
@@ -165,7 +166,9 @@ export const completeOnboardingProfile = async (req: AuthRequest, res: Response)
             zipCode: zipCode ? String(zipCode).trim().slice(0, 20) : null,
             city: city && String(city).trim() ? String(city).trim().slice(0, 80) : 'Posadas',
             province:
-              province && String(province).trim() ? String(province).trim().slice(0, 80) : 'Misiones',
+              province && String(province).trim()
+                ? String(province).trim().slice(0, 80)
+                : 'Misiones',
             reference: reference ? String(reference).trim().slice(0, 300) : null,
             latitude: validCoords ? latNum : null,
             longitude: validCoords ? lngNum : null,
@@ -205,7 +208,9 @@ export const completeOnboardingProfile = async (req: AuthRequest, res: Response)
           .json({ error: 'Este número de WhatsApp ya está asociado a otra cuenta.' });
       }
       if (error.meta?.target?.includes('dni')) {
-        return res.status(409).json({ error: 'Este DNI ya se encuentra registrado en otra cuenta.' });
+        return res
+          .status(409)
+          .json({ error: 'Este DNI ya se encuentra registrado en otra cuenta.' });
       }
       return res.status(409).json({ error: 'Alguno de los datos ingresados ya está en uso.' });
     }
@@ -261,100 +266,11 @@ export const updateMyAvatar = async (req: AuthRequest, res: Response) => {
   }
 };
 
-export const getDashboard = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    if (!userId) return res.status(401).json({ error: 'Usuario no identificado.' });
-
-    const [
-      metricsByState,
-      purchases,
-      sales,
-      pendingQuestions,
-      answersReceived,
-      pendingReviews,
-    ] = await Promise.all([
-      prisma.transaction.groupBy({
-        by: ['state'],
-        where: {
-          sellerId: userId,
-          state: { in: ['PAID_HELD', 'DISPUTED', 'FUNDS_RELEASED'] },
-        },
-        _sum: { sellerFinalAmount: true },
-      }),
-      prisma.transaction.findMany({
-        where: { buyerId: userId, deletedByBuyer: false },
-        take: 20,
-        include: {
-          product: { select: { title: true, price: true, images: true, id: true, type: true } },
-          seller: { select: { name: true, email: true } },
-          review: true,
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-      prisma.transaction.findMany({
-        where: { sellerId: userId, deletedBySeller: false },
-        take: 20,
-        include: {
-          product: { select: { title: true, price: true, images: true, id: true, type: true } },
-          buyer: { select: { name: true, email: true } },
-        },
-        orderBy: { createdAt: 'desc' },
-      }),
-      prisma.question.findMany({
-        where: { product: { store: { ownerId: userId } }, answer: null },
-        take: 30,
-        include: {
-          product: { select: { title: true, id: true, images: true } },
-          asker: { select: { name: true } },
-        },
-        orderBy: { createdAt: 'asc' },
-      }),
-      prisma.question.findMany({
-        where: { askerId: userId, answer: { not: null }, isReadByAsker: false },
-        take: 30,
-        include: {
-          product: { select: { title: true, id: true, images: true } },
-          asker: { select: { name: true } },
-        },
-        orderBy: { updatedAt: 'desc' },
-      }),
-      prisma.transaction.findMany({
-        where: { buyerId: userId, state: 'FUNDS_RELEASED', review: null },
-        take: 15,
-        include: {
-          seller: { select: { id: true, name: true } },
-          product: { select: { title: true } },
-        },
-        orderBy: { updatedAt: 'desc' },
-      }),
-    ]);
-
-    let retained = 0;
-    let released = 0;
-    for (const row of metricsByState) {
-      const amount = Number(row._sum.sellerFinalAmount || 0);
-      if (row.state === 'PAID_HELD' || row.state === 'DISPUTED') {
-        retained += amount;
-      } else if (row.state === 'FUNDS_RELEASED') {
-        released += amount;
-      }
-    }
-
-    return res.json({
-      metrics: { retained, released },
-      orders: { purchases, sales },
-      notifications: { pendingQuestions, answersReceived, pendingReviews },
-    });
-  } catch (error) {
-    console.error('Error en dashboard:', error);
-    return res.status(500).json({ error: 'Error al cargar el panel.' });
-  }
-};
-
 export const getUserProfile = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
+
     const profile = await prisma.professionalProfile.findUnique({
       where: { userId },
     });
@@ -390,9 +306,6 @@ export const updateUserProfile = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const cleanPortfolio = sanitizeHttpUrlList(portfolioImages, 20);
-    const cleanCertifications = sanitizeHttpUrlList(certifications, 15);
-
     const profile = await prisma.professionalProfile.upsert({
       where: { userId },
       update: {
@@ -400,8 +313,8 @@ export const updateUserProfile = async (req: AuthRequest, res: Response) => {
         biography: cleanBiography,
         experienceYears: cleanExperience,
         education: cleanEducation,
-        portfolioImages: cleanPortfolio,
-        certifications: cleanCertifications,
+        portfolioImages: sanitizeHttpUrlList(portfolioImages, 20),
+        certifications: sanitizeHttpUrlList(certifications, 15),
       },
       create: {
         userId,
@@ -409,8 +322,8 @@ export const updateUserProfile = async (req: AuthRequest, res: Response) => {
         biography: cleanBiography,
         experienceYears: cleanExperience,
         education: cleanEducation,
-        portfolioImages: cleanPortfolio,
-        certifications: cleanCertifications,
+        portfolioImages: sanitizeHttpUrlList(portfolioImages, 20),
+        certifications: sanitizeHttpUrlList(certifications, 15),
       },
     });
 
@@ -421,231 +334,18 @@ export const updateUserProfile = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Task 64B.3: Perfil público agrupado por tienda con métricas individuales y cero PII privada
 export const getPublicProfile = async (req: Request, res: Response) => {
   try {
     const userId = String(req.params.userId || '').trim();
     if (!userId) return res.status(400).json({ error: 'Identificador de usuario inválido.' });
 
-    const [user, completedTransactions, storeLinkedReviews] = await Promise.all([
-      prisma.user.findUnique({
-        where: { id: userId },
-        select: {
-          id: true,
-          name: true,
-          avatarUrl: true,
-          ratingAverage: true,
-          totalReviews: true,
-          createdAt: true,
-          professionalProfile: {
-            select: {
-              profession: true,
-              biography: true,
-              experienceYears: true,
-              education: true,
-              portfolioImages: true,
-              certifications: true,
-            },
-          },
-          reviewsReceived: {
-            take: 25,
-            orderBy: { createdAt: 'desc' },
-            select: {
-              id: true,
-              rating: true,
-              comment: true,
-              createdAt: true,
-              reviewer: { select: { name: true, avatarUrl: true } },
-              transaction: {
-                select: {
-                  product: {
-                    select: {
-                      storeId: true,
-                      store: { select: { name: true } },
-                    },
-                  },
-                },
-              },
-            },
-          },
-          stores: {
-            orderBy: { createdAt: 'asc' },
-            select: {
-              id: true,
-              name: true,
-              description: true,
-              logoUrl: true,
-              type: true,
-              isMerchantVerified: true,
-              ratingAverage: true,
-              totalReviews: true,
-              totalSales: true,
-              createdAt: true,
-              address: {
-                select: {
-                  city: true,
-                  province: true,
-                },
-              },
-              products: {
-                where: { status: 'DISPONIBLE', stock: { gt: 0 } },
-                orderBy: { createdAt: 'desc' },
-                take: 40,
-                select: {
-                  id: true,
-                  title: true,
-                  description: true,
-                  price: true,
-                  currency: true,
-                  type: true,
-                  status: true,
-                  images: true,
-                  condition: true,
-                  brand: true,
-                  model: true,
-                  year: true,
-                  mileage: true,
-                  createdAt: true,
-                  category: { select: { id: true, name: true, slug: true } },
-                },
-              },
-            },
-          },
-        },
-      }),
-      prisma.transaction.findMany({
-        where: {
-          sellerId: userId,
-          state: 'FUNDS_RELEASED',
-          productId: { not: null },
-        },
-        take: 500,
-        select: {
-          product: {
-            select: {
-              storeId: true,
-              type: true,
-            },
-          },
-        },
-      }),
-      prisma.review.findMany({
-        where: { reviewedId: userId },
-        take: 250,
-        select: {
-          rating: true,
-          transaction: {
-            select: {
-              product: {
-                select: {
-                  storeId: true,
-                },
-              },
-            },
-          },
-        },
-      }),
-    ]);
-
-    if (!user) return res.status(404).json({ error: 'Usuario no encontrado.' });
-
-    // Agregación de ventas/servicios concretados por tienda
-    const salesByStore = new Map<string, { products: number; services: number; total: number }>();
-    for (const tx of completedTransactions) {
-      const sId = tx.product?.storeId;
-      if (!sId) continue;
-      const entry = salesByStore.get(sId) || { products: 0, services: 0, total: 0 };
-      if (tx.product?.type === 'SERVICIO') {
-        entry.services += 1;
-      } else {
-        entry.products += 1;
-      }
-      entry.total += 1;
-      salesByStore.set(sId, entry);
-    }
-
-    // Agregación de reseñas y promedio por tienda
-    const reviewsByStore = new Map<string, { sum: number; count: number }>();
-    for (const rev of storeLinkedReviews) {
-      const sId = rev.transaction?.product?.storeId;
-      if (!sId) continue;
-      const entry = reviewsByStore.get(sId) || { sum: 0, count: 0 };
-      entry.sum += rev.rating;
-      entry.count += 1;
-      reviewsByStore.set(sId, entry);
-    }
-
-    const enrichedStores = user.stores.map((store) => {
-      const txStats = salesByStore.get(store.id) || { products: 0, services: 0, total: 0 };
-      const revStats = reviewsByStore.get(store.id) || { sum: 0, count: 0 };
-
-      const effectiveTotalReviews = Math.max(store.totalReviews || 0, revStats.count);
-      const effectiveRatingAverage =
-        revStats.count > 0
-          ? Math.round((revStats.sum / revStats.count) * 10) / 10
-          : Number(store.ratingAverage || 0);
-      const effectiveTotalSales = Math.max(store.totalSales || 0, txStats.total);
-      const completedProductSales =
-        store.type === 'SERVICE_PROFESSIONAL'
-          ? txStats.products
-          : Math.max(txStats.products, effectiveTotalSales - txStats.services);
-      const completedServicesCount =
-        store.type === 'SERVICE_PROFESSIONAL'
-          ? Math.max(txStats.services, effectiveTotalSales)
-          : txStats.services;
-
-      return {
-        ...store,
-        effectiveRatingAverage,
-        effectiveTotalReviews,
-        effectiveTotalSales,
-        completedProductSales,
-        completedServicesCount,
-        activeListingsCount: store.products.length,
-        products: store.products.map((prod) => ({
-          ...prod,
-          store: {
-            id: store.id,
-            name: store.name,
-            logoUrl: store.logoUrl,
-            type: store.type,
-          },
-        })),
-      };
-    });
+    const publicProfile = await fetchPublicProfileWithStoreMetrics(userId);
+    if (!publicProfile) return res.status(404).json({ error: 'Usuario no encontrado.' });
 
     res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
-    return res.json({
-      ...user,
-      stores: enrichedStores,
-    });
+    return res.json(publicProfile);
   } catch (error) {
     console.error('Error fetching public profile:', error);
     return res.status(500).json({ error: 'Error al cargar perfil público.' });
-  }
-};
-
-export const getMyNeeds = async (req: AuthRequest, res: Response) => {
-  try {
-    const userId = req.userId;
-    const needs = await prisma.needListing.findMany({
-      where: { userId },
-      take: 50,
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        userId: true,
-        title: true,
-        description: true,
-        estimatedBudget: true,
-        status: true,
-        createdAt: true,
-        updatedAt: true,
-      },
-    });
-    return res.json(needs);
-  } catch (error) {
-    console.error('Error fetching my needs:', error);
-    return res.status(500).json({ error: 'Error al cargar pedidos del Mercado Inverso.' });
   }
 };

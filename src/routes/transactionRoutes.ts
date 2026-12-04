@@ -6,14 +6,16 @@ import {
   releaseFunds,
   cancelTransaction,
   deleteTransaction,
-  handlePaymentWebhook,
-  disputeTransaction,
-  resolveDispute,
-  getDisputes,
   confirmDelivery,
   getTransactionById,
   simulatePayment,
 } from '../controllers/commerce/transactionController';
+import {
+  disputeTransaction,
+  resolveDispute,
+  getDisputes,
+} from '../controllers/commerce/disputeController';
+import { handlePaymentWebhook } from '../controllers/commerce/webhookController';
 import { authMiddleware, adminMiddleware } from '../middlewares/authMiddleware';
 
 const router = Router();
