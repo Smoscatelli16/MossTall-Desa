@@ -4,9 +4,9 @@ import crypto from 'crypto';
 import { MercadoPagoConfig, Payment } from 'mercadopago';
 import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
-import { decryptSecret } from '../../utils/tokenCrypto';
 import { createOrder } from '../../services/neoMandadosService';
 import { validateStateTransition } from '../../utils/transactionState';
+import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || '';
@@ -14,7 +14,9 @@ const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
 const verifyMercadoPagoSignature = (req: Request, dataId: string): boolean => {
-  if (!WEBHOOK_SECRET) return true;
+  if (!WEBHOOK_SECRET) {
+    return process.env.NODE_ENV !== 'production';
+  }
   const xSignature = req.headers['x-signature'] as string | undefined;
   const xRequestId = req.headers['x-request-id'] as string | undefined;
 
@@ -68,6 +70,22 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       return;
     }
 
+    // Idempotencia rápida por índice único mercadoPagoId
+    const alreadyProcessed = await prisma.transaction.findUnique({
+      where: { mercadoPagoId: dataId },
+      select: { id: true, state: true },
+    });
+
+    if (
+      alreadyProcessed &&
+      (alreadyProcessed.state === 'PAID_HELD' ||
+        alreadyProcessed.state === 'DELIVERY_CONFIRMED' ||
+        alreadyProcessed.state === 'FUNDS_RELEASED')
+    ) {
+      res.status(200).send('OK');
+      return;
+    }
+
     let paymentInfo: any = null;
 
     if (MP_ACCESS_TOKEN) {
@@ -85,20 +103,18 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
         select: {
           product: {
             select: {
-              store: {
-                select: {
-                  mpAccessToken: true,
-                },
-              },
+              storeId: true,
             },
           },
         },
       });
 
-      if (candidateTx?.product?.store?.mpAccessToken) {
-        const sellerToken = decryptSecret(candidateTx.product.store.mpAccessToken);
-        const sellerClient = new MercadoPagoConfig({ accessToken: sellerToken });
-        paymentInfo = await new Payment(sellerClient).get({ id: dataId });
+      if (candidateTx?.product?.storeId) {
+        const storeToken = await ensureValidStoreMpAccessToken(candidateTx.product.storeId);
+        if (storeToken) {
+          const sellerClient = new MercadoPagoConfig({ accessToken: storeToken.accessToken });
+          paymentInfo = await new Payment(sellerClient).get({ id: dataId });
+        }
       }
     }
 
@@ -147,34 +163,34 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       return;
     }
 
-    if (
-      existingTx.state === 'PAID_HELD' ||
-      existingTx.state === 'DELIVERY_CONFIRMED' ||
-      existingTx.state === 'FUNDS_RELEASED'
-    ) {
-      res.status(200).send('OK');
-      return;
-    }
-
     if (!validateStateTransition(existingTx.state, 'PAID_HELD')) {
       res.status(200).send('OK');
       return;
     }
 
-    await prisma.transaction.update({
-      where: { id: existingTx.id },
-      data: {
-        state: 'PAID_HELD',
-        mercadoPagoId: dataId,
-        history: {
-          create: {
-            oldState: existingTx.state,
-            newState: 'PAID_HELD',
-            actorId: `WEBHOOK_MP_${dataId}`,
+    try {
+      await prisma.transaction.update({
+        where: { id: existingTx.id },
+        data: {
+          state: 'PAID_HELD',
+          mercadoPagoId: dataId,
+          reservedUntil: null,
+          history: {
+            create: {
+              oldState: existingTx.state,
+              newState: 'PAID_HELD',
+              actorId: `WEBHOOK_MP_${dataId}`,
+            },
           },
         },
-      },
-    });
+      });
+    } catch (updateErr: any) {
+      if (updateErr?.code === 'P2002') {
+        res.status(200).send('OK');
+        return;
+      }
+      throw updateErr;
+    }
 
     if (
       existingTx.shipment &&
@@ -211,9 +227,9 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
 
     if (resend) {
       if (existingTx.seller?.email) {
-        resend.emails
+        void resend.emails
           .send({
-            from: 'Mission Vende Pagos <onboarding@resend.dev>',
+            from: 'Mission Vende Pagos <no-reply@missionvende.com>',
             to: existingTx.seller.email,
             subject: '💸 ¡Nueva venta acreditada y protegida en Mission Vende!',
             html: `<p>Se acreditó el pago de la orden <strong>#${existingTx.id.slice(-6).toUpperCase()}</strong>. Prepará el despacho.</p>`,
@@ -221,9 +237,9 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
           .catch(console.error);
       }
       if (existingTx.buyer?.email) {
-        resend.emails
+        void resend.emails
           .send({
-            from: 'Mission Vende Pagos <onboarding@resend.dev>',
+            from: 'Mission Vende Pagos <no-reply@missionvende.com>',
             to: existingTx.buyer.email,
             subject: '🔒 Tu compra está protegida en el Fideicomiso',
             html: `<p>Recibimos tu pago por $${Number(existingTx.amount).toLocaleString('es-AR')}. Tu dinero queda resguardado hasta la entrega.</p>`,
@@ -239,5 +255,4 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
   }
 };
 
-// Alias para compatibilidad con transactionRoutes.ts (POST /api/transactions/webhook)
 export const handlePaymentWebhook = handleMercadoPagoWebhook;

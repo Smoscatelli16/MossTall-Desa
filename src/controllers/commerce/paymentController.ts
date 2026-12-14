@@ -5,7 +5,6 @@ import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { calculateCheckoutAmounts, round2 } from '../../utils/checkoutCalculator';
-import { decryptSecret } from '../../utils/tokenCrypto';
 import { createOrder } from '../../services/neoMandadosService';
 import { MAX_QUANTITY_PER_ORDER, parseOrderQuantity } from '../../utils/orderQuantity';
 import {
@@ -14,6 +13,9 @@ import {
 } from '../../utils/shippingCalculator';
 import { reserveProductStockAtomic, restoreProductStock } from '../../services/stockService';
 import { buildTransactionFinancialData } from '../../utils/transactionState';
+import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
+
+const BRICK_RESERVATION_TTL_MS = 30 * 60 * 1000; // 30 minutos para completar el Brick
 
 export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -67,6 +69,11 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
     const validShipping = Number.isFinite(safeShipping) && safeShipping >= 0 ? safeShipping : 0;
     const subtotal = round2(product.price * qtyCheck.quantity);
 
+    const validMpToken =
+      product.store.mpCollectorId && product.store.mpAccessToken
+        ? await ensureValidStoreMpAccessToken(product.store.id)
+        : null;
+
     const breakdown = calculateCheckoutAmounts({
       productPrice: subtotal,
       shippingCost: validShipping,
@@ -80,7 +87,7 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
       subtotal,
       maxQuantity:
         product.type === 'PRODUCTO' ? Math.min(product.stock, MAX_QUANTITY_PER_ORDER) : 1,
-      isMpSplitEnabled: Boolean(product.store.mpCollectorId && product.store.mpAccessToken),
+      isMpSplitEnabled: Boolean(validMpToken),
       breakdown,
     });
   } catch (error) {
@@ -132,9 +139,28 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
     const [product, buyer] = await Promise.all([
       prisma.product.findUnique({
         where: { id: String(productId) },
-        include: {
+        select: {
+          id: true,
+          title: true,
+          price: true,
+          stock: true,
+          status: true,
+          type: true,
+          deliveryMode: true,
           store: {
-            include: { address: true },
+            select: {
+              id: true,
+              ownerId: true,
+              mpCollectorId: true,
+              mpAccessToken: true,
+              address: {
+                select: {
+                  id: true,
+                  latitude: true,
+                  longitude: true,
+                },
+              },
+            },
           },
         },
       }),
@@ -176,11 +202,12 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       return;
     }
 
-    if (!product.store.mpCollectorId || !product.store.mpAccessToken) {
+    const validMpToken = await ensureValidStoreMpAccessToken(product.store.id);
+    if (!validMpToken) {
       res.status(409).json({
         error: 'MP_OAUTH_NOT_LINKED',
         message:
-          'Este comercio aún no vinculó su cuenta de Mercado Pago para cobros directos. Podés abonar por transferencia.',
+          'La vinculación de Mercado Pago de este comercio no está activa o expiró. Podés abonar por transferencia.',
       });
       return;
     }
@@ -198,6 +225,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
 
       const destAddress = await prisma.address.findFirst({
         where: { id: String(addressId), userId: buyerId },
+        select: { id: true, latitude: true, longitude: true },
       });
 
       if (!destAddress || !destAddress.latitude || !destAddress.longitude) {
@@ -231,6 +259,9 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       applyGatewaySurcharge: applySurcharge,
     });
 
+    const reservedUntil =
+      product.type === 'PRODUCTO' ? new Date(Date.now() + BRICK_RESERVATION_TTL_MS) : null;
+
     const createdTx = await prisma.$transaction(async (tx) => {
       if (product.type === 'PRODUCTO') {
         await reserveProductStockAtomic(tx, product.id, safeQuantity);
@@ -243,6 +274,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
           productId: product.id,
           paymentGateway: 'MERCADO_PAGO',
           state: 'PENDING',
+          reservedUntil,
           ...prismaData,
           history: {
             create: {
@@ -273,9 +305,8 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       reservedQuantity = safeQuantity;
     }
 
-    const sellerAccessToken = decryptSecret(product.store.mpAccessToken);
     const sellerMpClient = new MercadoPagoConfig({
-      accessToken: sellerAccessToken,
+      accessToken: validMpToken.accessToken,
       options: {
         idempotencyKey: idempotencyKey || `brick_${createdTx.id}`,
       },
@@ -324,6 +355,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
           data: {
             state: 'PAID_HELD',
             mercadoPagoId: mpPaymentId,
+            reservedUntil: null,
             history: {
               create: {
                 oldState: current.state,
@@ -406,6 +438,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
         where: { id: createdTx.id },
         data: {
           state: 'REFUNDED',
+          reservedUntil: null,
           history: {
             create: {
               oldState: 'PENDING',

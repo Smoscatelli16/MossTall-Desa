@@ -7,13 +7,13 @@ export interface CheckoutCalculationInput {
 
 export interface CheckoutCalculationResult {
   productPrice: number;         // P
-  shippingCost: number;         // E
+  shippingCost: number;         // E (lo recauda la plataforma para pagar Neo Mandados)
   sellerCommission: number;     // C_vendedor = round2(P * 0.05)
   buyerServiceTax: number;      // I_comprador = round2(C_vendedor * r_imp)
   gatewayFinancialFee: number;  // F_mp
   buyerTotal: number;           // T_comprador = round2(P + E + I_comprador + F_mp)
   sellerNetPayout: number;      // L_vendedor = round2(P - C_vendedor)
-  applicationFee: number;       // application_fee = round2(C_vendedor + I_comprador)
+  applicationFee: number;       // application_fee = round2(C_vendedor + I_comprador + E + F_mp)
   taxRateApplied: number;
   gatewayRateApplied: number;
 }
@@ -45,7 +45,12 @@ export const calculateCheckoutAmounts = (
 
   const buyerTotal = round2(P + E + buyerServiceTax + gatewayFinancialFee);
   const sellerNetPayout = round2(P - sellerCommission);
-  const applicationFee = round2(sellerCommission + buyerServiceTax);
+
+  // En Split MP el cobro entra al collector del vendedor y application_fee deriva a la plataforma:
+  // comisión vendedor + impuesto servicio comprador + envío Neo Mandados + recargo financiero.
+  const applicationFee = round2(
+    sellerCommission + buyerServiceTax + E + gatewayFinancialFee
+  );
 
   return {
     productPrice: P,

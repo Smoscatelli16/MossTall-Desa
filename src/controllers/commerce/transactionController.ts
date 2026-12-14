@@ -21,6 +21,7 @@ import {
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
+const PENDING_PRODUCT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas para transferencias o checkout estándar
 
 const mpClient = new MercadoPagoConfig({ accessToken: MP_ACCESS_TOKEN });
 const refundClient = new PaymentRefund(mpClient);
@@ -53,7 +54,14 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
     if (transactionId) {
       const existingTx = await prisma.transaction.findUnique({
         where: { id: String(transactionId) },
-        include: { product: { select: { title: true } } },
+        select: {
+          id: true,
+          buyerId: true,
+          state: true,
+          amount: true,
+          targetNetAmount: true,
+          product: { select: { title: true } },
+        },
       });
 
       if (!existingTx) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -88,7 +96,14 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
     } else if (productId) {
       const product = await prisma.product.findUnique({
         where: { id: String(productId) },
-        include: {
+        select: {
+          id: true,
+          title: true,
+          price: true,
+          type: true,
+          stock: true,
+          status: true,
+          deliveryMode: true,
           store: {
             select: {
               id: true,
@@ -141,6 +156,7 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
             paymentGateway,
             ...prismaData,
             state: 'PENDING',
+            reservedUntil: null,
             history: { create: { newState: 'PENDING', actorId: buyerId } },
           },
         });
@@ -160,6 +176,11 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
         return res.status(400).json({ error: 'Producto no disponible.' });
       }
 
+      const reservedUntil =
+        product.type === 'PRODUCTO'
+          ? new Date(Date.now() + PENDING_PRODUCT_RESERVATION_TTL_MS)
+          : null;
+
       activeTransaction = await prisma.$transaction(async (tx) => {
         await reserveProductStockAtomic(tx, product.id, safeQuantity);
 
@@ -171,6 +192,7 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
             paymentGateway,
             ...prismaData,
             state: 'PENDING',
+            reservedUntil,
             history: { create: { newState: 'PENDING', actorId: buyerId } },
           },
         });
@@ -248,7 +270,13 @@ export const createDynamicCheckout = async (req: AuthRequest, res: Response) => 
 
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: { product: { select: { title: true, type: true } } },
+      select: {
+        id: true,
+        sellerId: true,
+        state: true,
+        productId: true,
+        product: { select: { title: true, type: true } },
+      },
     });
 
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -323,7 +351,11 @@ export const confirmDelivery = async (req: AuthRequest, res: Response) => {
   try {
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        buyerId: true,
+        state: true,
+        sellerPayout: true,
         seller: { select: { email: true } },
       },
     });
@@ -347,9 +379,9 @@ export const confirmDelivery = async (req: AuthRequest, res: Response) => {
     });
 
     if (resend && transaction.seller.email) {
-      resend.emails
+      void resend.emails
         .send({
-          from: 'MossTall Pagos <onboarding@resend.dev>',
+          from: 'Mission Vende Pagos <no-reply@missionvende.com>',
           to: transaction.seller.email,
           subject: '💰 ¡Venta Completada! Fondos en camino',
           html: `<p>El comprador ha confirmado la entrega. Transferimos $${sellerPayoutNumber.toLocaleString('es-AR')} a tu cuenta.</p>`,
@@ -372,7 +404,12 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
   try {
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        buyerId: true,
+        sellerId: true,
+        state: true,
+        sellerPayout: true,
         seller: { select: { email: true } },
         product: { select: { store: { select: { cvu: true, cbu: true } } } },
       },
@@ -400,7 +437,8 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
     );
 
     if (!transferResult.success) {
-      return res.status(502).json({ error: 'Error banco.', details: transferResult.error });
+      console.error(`❌ [TransactionController]: Fallo BIND releaseFunds tx ${transaction.id}:`, transferResult.error);
+      return res.status(502).json({ error: 'Error al procesar la transferencia bancaria.' });
     }
 
     const updatedTransaction = await prisma.transaction.update({
@@ -415,9 +453,9 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
     });
 
     if (resend && transaction.seller.email) {
-      resend.emails
+      void resend.emails
         .send({
-          from: 'MossTall Pagos <onboarding@resend.dev>',
+          from: 'Mission Vende Pagos <no-reply@missionvende.com>',
           to: transaction.seller.email,
           subject: '🎉 ¡Fondos Liberados a tu cuenta!',
           html: `<h1>¡Buenas noticias!</h1><p>El dinero ha sido transferido a tu CBU/CVU terminado en ${targetCvuCbu.slice(-4)}.</p><p><strong>Monto depositado:</strong> $${sellerPayoutNumber.toLocaleString('es-AR')}</p>`,
@@ -432,7 +470,7 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 5. CANCELACIÓN (Restaura cantidad exacta reservada)
+// 5. CANCELACIÓN (Restaura cantidad exacta reservada y limpia reservedUntil)
 export const cancelTransaction = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
@@ -440,7 +478,17 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
   try {
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: { product: { select: { type: true, price: true } } },
+      select: {
+        id: true,
+        buyerId: true,
+        sellerId: true,
+        state: true,
+        paymentGateway: true,
+        mercadoPagoId: true,
+        targetNetAmount: true,
+        productId: true,
+        product: { select: { type: true, price: true } },
+      },
     });
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
     if (transaction.buyerId !== userId && transaction.sellerId !== userId) {
@@ -464,7 +512,8 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
           requestOptions: { idempotencyKey },
         });
       } catch (mpError: any) {
-        return res.status(502).json({ error: 'Fallo en MP.', details: mpError.message });
+        console.error(`❌ [TransactionController]: Fallo MP refund cancel tx ${transaction.id}:`, mpError?.message);
+        return res.status(502).json({ error: 'Error procesando el reembolso en Mercado Pago.' });
       }
     }
 
@@ -477,6 +526,7 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
         where: { id },
         data: {
           state: 'REFUNDED',
+          reservedUntil: null,
           history: {
             create: { oldState: transaction.state, newState: 'REFUNDED', actorId: userId },
           },
@@ -564,7 +614,7 @@ export const simulatePayment = async (req: AuthRequest, res: Response) => {
     const { id } = req.params;
     const tx = await prisma.transaction.update({
       where: { id },
-      data: { state: 'PAID_HELD' },
+      data: { state: 'PAID_HELD', reservedUntil: null },
     });
     return res.json({ message: 'Pago simulado OK', transaction: tx });
   } catch (error) {

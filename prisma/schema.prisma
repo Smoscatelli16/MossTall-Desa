@@ -85,11 +85,11 @@ enum ShipmentStatus {
 
 // BRIEF #056 (Task 56.2): Estados de la Cola de Reintentos Logísticos
 enum ShipmentQueueStatus {
-  PENDING           // Esperando primer intento o próximo retry con backoff
-  PROCESSING        // Bloqueado por el cron mientras llama a Neo Mandados
-  SUCCESS           // Shipment creado exitosamente en Neo Mandados
-  FAILED            // Fallo técnico (se conserva para auditoría tras recuperación manual)
-  MANUAL_OVERRIDE   // Agotados los 5 intentos: requiere intervención del operador
+  PENDING
+  PROCESSING
+  SUCCESS
+  FAILED
+  MANUAL_OVERRIDE
 }
 
 // BRIEF #057 (Task 57.2): Tipología Espacial Inferida de Domicilios (Uso Interno)
@@ -128,6 +128,14 @@ enum NeedSentimentLabel {
   OPPORTUNITY
 }
 
+// BRIEF #065 (Task 65.5): Estado de solicitud de Botón de Arrepentimiento (Res. 424/2020)
+enum WithdrawalRequestStatus {
+  PENDING
+  IN_REVIEW
+  RESOLVED
+  REJECTED
+}
+
 // --- MODELOS DE DATOS ---
 
 // 1. Modelo de CATEGORÍAS JERÁRQUICAS MULTINIVEL (BRIEF #062C - Task 62C.1)
@@ -135,7 +143,7 @@ model Category {
   id        String      @id @default(uuid())
   name      String
   slug      String      @unique
-  level     Int         @default(1) // 1 = Principal, 2 = Subcategoría, 3 = Tipo Específico
+  level     Int         @default(1)
   storeType ListingType @default(PRODUCTO)
   parentId  String?
   parent    Category?   @relation("SubCategories", fields: [parentId], references: [id])
@@ -154,21 +162,21 @@ model Category {
 model User {
   id                  String    @id @default(uuid())
   email               String    @unique
-  password            String?   // Opcional para soportar Google OAuth
+  password            String?
   name                String?
-  avatarUrl           String?   // BRIEF #061B (Task 61B.2): Foto de perfil (Sync Google o subida propia)
+  avatarUrl           String?
   role                Role      @default(USER)
 
   // -- EMPALME KYC Y BLINDAJE LEGAL --
-  dni                 String?   @unique // KYC Progresivo: Se llena en onboarding o al crear Tienda
-  phone               String?   @unique // TASK 49.2: Unicidad validada
-  birthDate           DateTime? // TASK 52.3: Validación de mayoría de edad (+18)
+  dni                 String?   @unique
+  phone               String?   @unique
+  birthDate           DateTime?
 
-  // TASK 53.2: Registro de Auditoría de Aceptación Legal
+  // TASK 53.2 / 65.5: Registro de Auditoría de Aceptación Legal
   termsAccepted       Boolean   @default(false)
   termsAcceptedAt     DateTime?
-  acceptedTermsAt     DateTime  @default(now()) // Timestamp inmutable de aceptación inicial
-  termsVersion        String    @default("1.0") // Control de versionado contractual
+  acceptedTermsAt     DateTime  @default(now())
+  termsVersion        String    @default("1.0")
 
   // -- BRIEF #052: MURO DE SEGURIDAD BASE Y TELEMETRÍA --
   isEmailVerified     Boolean   @default(false)
@@ -185,12 +193,12 @@ model User {
   // -- RELACIÓN MULTI-TIENDA (BRIEF #040) --
   stores              Store[]   @relation("UserStores")
 
-  services            Service[] // (Legacy)
+  services            Service[]
 
   // Relación Mercado Inverso (Brief #038)
   needs               NeedListing[] @relation("UserNeeds")
 
-  transactionsAsBuyer Transaction[] @relation("BuyerTransactions")
+  transactionsAsBuyer  Transaction[] @relation("BuyerTransactions")
   transactionsAsSeller Transaction[] @relation("SellerTransactions")
 
   // -- SISTEMA DE CALIFICACIONES LEGACY (Rating) --
@@ -224,7 +232,6 @@ model User {
   // BRIEF #061B (Task 61B.3): Billetera de cuentas bancarias / billeteras guardadas
   bankAccounts        BankAccount[]
 
-  // BRIEF #039: Índices para búsquedas rápidas por email
   @@index([email])
 }
 
@@ -250,11 +257,11 @@ model BankAccount {
   id           String   @id @default(cuid())
   user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   userId       String
-  label        String   // Ej: "Mercado Pago Principal", "Banco Macro"
-  bankOrWallet String?  // Entidad bancaria o billetera
-  cbuOrCvu     String?  // Exactamente 22 dígitos numéricos
-  alias        String?  // Entre 6 y 20 caracteres alfanuméricos con puntos/guiones
-  holderName   String   // Titular de la cuenta
+  label        String
+  bankOrWallet String?
+  cbuOrCvu     String?
+  alias        String?
+  holderName   String
   cuitOrDni    String?
   isDefault    Boolean  @default(false)
   createdAt    DateTime @default(now())
@@ -262,7 +269,7 @@ model BankAccount {
   @@index([userId])
 }
 
-// 2.1 Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT #060 + AVATAR #061B + KYC #062A)
+// 2.1 Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT #060 + KYC #062A + LEGAL #065)
 model Store {
   id                  String      @id @default(uuid())
 
@@ -275,13 +282,19 @@ model Store {
 
   type                StoreType
 
-  // TASK 53.4 / 62A.4: Disparador de KYC Progresivo y evidencia documental privada
+  // TASK 53.4 / 62A.4 / 65.3: Evidencia documental KYC privada (almacenamiento privado)
   isMerchantVerified  Boolean     @default(false)
   kycDniFrontUrl      String?
   kycDniBackUrl       String?
   kycSelfieUrl        String?
   kycFallbackReason   String?
   kycSubmittedAt      DateTime?
+
+  // TASK 65.5: Registro de aceptación legal al abrir tienda
+  termsAccepted       Boolean     @default(false)
+  termsAcceptedAt     DateTime?
+  termsVersion        String      @default("1.0")
+  acceptedIp          String?
 
   // -- DATOS BANCARIOS DESACOPLADOS DEL USUARIO --
   cbu                 String?
@@ -303,13 +316,28 @@ model Store {
   createdAt           DateTime    @default(now())
   updatedAt           DateTime    @updatedAt
 
-  // Los productos ahora pertenecen a la tienda, no al usuario
   products            Product[]   @relation("StoreProducts")
-
-  // TASK 54.1: Domicilio comercial de origen para el cálculo de envíos
   address             Address?    @relation("StoreAddress")
+  kycAuditLogs        KycAuditLog[]
 
   @@index([ownerId])
+  @@index([isMerchantVerified])
+}
+
+// 2.2 Modelo de AUDITORÍA INMUTABLE DE KYC (BRIEF #065 - Task 65.3)
+model KycAuditLog {
+  id        String   @id @default(uuid())
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  storeId   String
+  adminId   String
+  action    String   // Ej: "VIEW_EVIDENCE", "APPROVE", "REJECT"
+  reason    String?  @db.Text
+  ipAddress String?
+  createdAt DateTime @default(now())
+
+  @@index([storeId])
+  @@index([adminId])
+  @@index([createdAt])
 }
 
 // 3. Modelo de PERFIL PROFESIONAL (SPEC #010)
@@ -331,7 +359,7 @@ model ProfessionalProfile {
   updatedAt       DateTime  @updatedAt
 }
 
-// 4. Modelo de PRODUCTO (Publicación ligada a la Tienda + Multimoneda #061C + Entrega #063B)
+// 4. Modelo de PRODUCTO
 model Product {
   id                String       @id @default(uuid())
 
@@ -400,7 +428,6 @@ model NeedListing {
   estimatedBudget Float?
   status          NeedListingStatus   @default(OPEN)
 
-  // BRIEF #058 (Task 58.2): Etiquetado semántico interno (Zero-PII / Nunca exponer en JSON público)
   sentimentLabel  NeedSentimentLabel?
   urgencyScore    Int?
   detectedTopics  String[]            @default([])
@@ -418,18 +445,18 @@ model NeedListing {
 
 // 6. Modelo de TRANSACCIÓN
 model Transaction {
-  id                 String            @id @default(uuid())
-  buyer              User              @relation("BuyerTransactions", fields: [buyerId], references: [id])
-  buyerId            String
-  seller             User              @relation("SellerTransactions", fields: [sellerId], references: [id])
-  sellerId           String
+  id                   String            @id @default(uuid())
+  buyer                User              @relation("BuyerTransactions", fields: [buyerId], references: [id])
+  buyerId              String
+  seller               User              @relation("SellerTransactions", fields: [sellerId], references: [id])
+  sellerId             String
 
-  product            Product?          @relation(fields: [productId], references: [id])
-  productId          String?
-  service            Service?          @relation(fields: [serviceId], references: [id])
-  serviceId          String?
+  product              Product?          @relation(fields: [productId], references: [id])
+  productId            String?
+  service              Service?          @relation(fields: [serviceId], references: [id])
+  serviceId            String?
 
-  state              TransactionState  @default(PENDING)
+  state                TransactionState  @default(PENDING)
   paymentGateway       PaymentGateway    @default(MERCADO_PAGO)
 
   amount               Decimal
@@ -443,25 +470,29 @@ model Transaction {
   netPlatformFeeAmount Decimal @default(0)
   sellerFinalAmount    Decimal @default(0)
 
-  mercadoPagoId   String?           @unique
-  isReverseMarket Boolean @default(false)
+  mercadoPagoId        String?           @unique
+  isReverseMarket      Boolean           @default(false)
 
-  deletedByBuyer  Boolean @default(false)
-  deletedBySeller Boolean @default(false)
+  // BRIEF #065 (Task 65.2): Expiración de reserva de stock en órdenes PENDING
+  reservedUntil        DateTime?
 
-  createdAt       DateTime          @default(now())
-  updatedAt       DateTime          @updatedAt
+  deletedByBuyer       Boolean @default(false)
+  deletedBySeller      Boolean @default(false)
 
-  rating          Rating?
-  review          Review?
-  chatRoom        ChatRoom?
-  history         TransactionHistory[]
-  shipment        Shipment?
+  createdAt            DateTime          @default(now())
+  updatedAt            DateTime          @updatedAt
+
+  rating               Rating?
+  review               Review?
+  chatRoom             ChatRoom?
+  history              TransactionHistory[]
+  shipment             Shipment?
   shipmentQueueEntries ShipmentQueue[]
 
   @@index([buyerId])
   @@index([sellerId])
   @@index([state])
+  @@index([state, reservedUntil])
 }
 
 // 6.1 Modelo de HISTORIAL DE TRANSACCIONES (Audit Trail)
@@ -559,17 +590,19 @@ model Message {
   createdAt     DateTime  @default(now())
 }
 
-// 12. SISTEMA DE AUTENTICACIÓN OTP (BRIEF #050)
+// 12. SISTEMA DE AUTENTICACIÓN OTP (BRIEF #050 + BLINDAJE #065)
 model OtpVerification {
-  id        String   @id @default(uuid())
-  phone     String
-  code      String
-  expiresAt DateTime
-  verified  Boolean  @default(false)
-  attempts  Int      @default(0)
-  createdAt DateTime @default(now())
+  id         String    @id @default(uuid())
+  phone      String
+  code       String
+  expiresAt  DateTime
+  verified   Boolean   @default(false)
+  consumedAt DateTime?
+  attempts   Int       @default(0)
+  createdAt  DateTime  @default(now())
 
   @@index([phone])
+  @@index([expiresAt])
 }
 
 // 13. Modelo de BANNERS PUBLICITARIOS (BRIEF #051)
@@ -586,7 +619,6 @@ model Banner {
 
 // --- TASK 54.1: MODELOS LOGÍSTICOS Y GEOGRÁFICOS ---
 
-// 14. Modelo de DIRECCIONES GEOLOCALIZADAS
 model Address {
   id             String               @id @default(uuid())
   street         String
@@ -599,7 +631,6 @@ model Address {
   latitude       Float?
   longitude      Float?
 
-  // BRIEF #057 (Task 57.2): Clasificación espacial inferida (solo analítica interna)
   inferredType   AddressInferredType?
 
   user           User?                @relation("UserAddresses", fields: [userId], references: [id])
@@ -615,7 +646,6 @@ model Address {
   updatedAt      DateTime             @updatedAt
 }
 
-// 15. Modelo de ENVÍOS / TRACKING (Neo Mandados Integration)
 model Shipment {
   id                   String         @id @default(uuid())
   transaction          Transaction    @relation(fields: [transactionId], references: [id])
@@ -636,9 +666,6 @@ model Shipment {
   @@index([status])
 }
 
-// --- BRIEF #056 (TASK 56.2): RESILIENCIA LOGÍSTICA NEO MANDADOS ---
-
-// 16. Modelo de COLA DE REINTENTOS DE SHIPMENTS
 model ShipmentQueue {
   id              String              @id @default(uuid())
   transaction     Transaction         @relation(fields: [transactionId], references: [id])
@@ -655,9 +682,6 @@ model ShipmentQueue {
   @@index([transactionId])
 }
 
-// --- BRIEF #057 (TASK 57.3): GRAFO SOCIAL LATENTE (USO INTERNO / ANALÍTICA) ---
-
-// 17. Modelo de ARISTAS SOCIALES INFERIDAS
 model SocialEdge {
   id                String   @id @default(uuid())
   sourceUser        User     @relation("SocialEdgesFrom", fields: [sourceUserId], references: [id])
@@ -674,12 +698,9 @@ model SocialEdge {
   @@index([targetUserId])
 }
 
-// --- BRIEF #058: MOTOR DE ANÁLISIS SOCIOPOLÍTICO (IVIT Y LIQUIDEZ ESTATAL) ---
-
-// 18. Snapshots del Índice de Vulnerabilidad de Infraestructura (Task 58.1)
 model IvitSnapshot {
   id                  String          @id @default(uuid())
-  zone                String          // Municipio / localidad (ej. "Posadas", "Oberá")
+  zone                String
   category            IvitCategory
   windowType          AnalyticsWindow @default(DAILY)
   windowStart         DateTime
@@ -688,8 +709,8 @@ model IvitSnapshot {
   signalCount         Int             @default(0)
   baselineAvg         Float           @default(0)
   relativeVolume      Float           @default(0)
-  baselineVariation   Float           @default(0) // Porcentaje vs línea base histórica
-  ivitScore           Int             @default(0) // Escala 0 - 100
+  baselineVariation   Float           @default(0)
+  ivitScore           Int             @default(0)
   level               IvitLevel       @default(NORMAL)
 
   createdAt           DateTime        @default(now())
@@ -699,12 +720,11 @@ model IvitSnapshot {
   @@index([level])
 }
 
-// 19. Calendario Configurable de Ciclos de Pago Estatal (Task 58.3)
 model StatePaymentCycle {
   id           String   @id @default(uuid())
-  name         String   // Ej. "Haberes Activos Administración Pública"
-  cycleType    String   // Ej. "HABERES_ACTIVOS", "PASIVOS_IPS", "AGUINALDO", "BONO"
-  municipality String?  // Null = aplica a toda la provincia de Misiones
+  name         String
+  cycleType    String
+  municipality String?
   startDate    DateTime
   endDate      DateTime
   isActive     Boolean  @default(true)
@@ -716,7 +736,6 @@ model StatePaymentCycle {
   @@index([isActive, startDate, endDate])
 }
 
-// 20. Snapshots de Sensibilidad / Liquidez Estatal por Municipio (Task 58.3)
 model StateLiquiditySnapshot {
   id                    String   @id @default(uuid())
   municipality          String
@@ -730,10 +749,30 @@ model StateLiquiditySnapshot {
   totalVolume           Decimal  @default(0)
   avgTicket             Decimal  @default(0)
   relativeVolume        Float    @default(0)
-  variationVsBaseline   Float    @default(0) // Variación % frente a días no vinculados a cobro estatal
+  variationVsBaseline   Float    @default(0)
 
   createdAt             DateTime @default(now())
 
   @@unique([municipality, windowStart, windowEnd])
   @@index([municipality, windowStart])
+}
+
+// 21. BOTÓN DE ARREPENTIMIENTO (Resolución 424/2020 - Brief #065 Task 65.5)
+model WithdrawalRequest {
+  id             String                  @id @default(uuid())
+  trackingCode   String                  @unique
+  orderReference String
+  email          String
+  reason         String?                 @db.Text
+  status         WithdrawalRequestStatus @default(PENDING)
+  ipAddress      String?
+  adminNotes     String?                 @db.Text
+  resolvedBy     String?
+  resolvedAt     DateTime?
+  createdAt      DateTime                @default(now())
+  updatedAt      DateTime                @updatedAt
+
+  @@index([status, createdAt])
+  @@index([orderReference])
+  @@index([email])
 }

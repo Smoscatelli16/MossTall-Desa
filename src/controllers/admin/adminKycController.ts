@@ -1,12 +1,29 @@
 // src/controllers/admin/adminKycController.ts
-import { Response } from 'express';
+import { Request, Response } from 'express';
 import { NeedSentimentLabel, Prisma, ShipmentStatus, TransactionState } from '@prisma/client';
 import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
+import { createTemporarySignedKycUrl } from '../../services/kycStorageService';
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
+
+const escapeHtml = (raw: string): string =>
+  raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const extractClientIp = (req: Request): string | null => {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.trim()) {
+    return forwarded.split(',')[0].trim().slice(0, 64);
+  }
+  return req.socket.remoteAddress || null;
+};
 
 const maskAccount = (value?: string | null): string | null => {
   if (!value) return null;
@@ -86,7 +103,7 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
     const stores = await prisma.store.findMany({
       where: whereClause,
       orderBy: { createdAt: 'desc' },
-      take: 100,
+      take: 80,
       select: {
         id: true,
         name: true,
@@ -134,6 +151,8 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
       },
     });
 
+    // No exponemos URLs crudas del bucket privado en el listado masivo;
+    // el operador solicita URLs firmadas temporales bajo demanda con auditoría.
     const sanitizedStores = stores.map((store) => ({
       id: store.id,
       name: store.name,
@@ -142,9 +161,9 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
       type: store.type,
       isMerchantVerified: store.isMerchantVerified,
       kycEvidence: {
-        dniFrontUrl: store.kycDniFrontUrl || null,
-        dniBackUrl: store.kycDniBackUrl || null,
-        selfieUrl: store.kycSelfieUrl || null,
+        hasDniFront: Boolean(store.kycDniFrontUrl),
+        hasDniBack: Boolean(store.kycDniBackUrl),
+        hasSelfie: Boolean(store.kycSelfieUrl),
         fallbackReason: store.kycFallbackReason || null,
         submittedAt: store.kycSubmittedAt || null,
       },
@@ -172,6 +191,65 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
   }
 };
 
+/**
+ * Task 65.3: Emite URLs firmadas temporales (TTL 5 min) exclusivamente para operadores ADMIN
+ * y registra el acceso en el log inmutable KycAuditLog.
+ */
+export const getStoreKycSignedUrls = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const storeId = String(req.params.storeId || '').trim();
+    const operatorId = req.userId;
+
+    if (!operatorId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+
+    const store = await prisma.store.findUnique({
+      where: { id: storeId },
+      select: {
+        id: true,
+        kycDniFrontUrl: true,
+        kycDniBackUrl: true,
+        kycSelfieUrl: true,
+      },
+    });
+
+    if (!store) {
+      res.status(404).json({ error: 'Comercio no encontrado.' });
+      return;
+    }
+
+    const TTL_SECONDS = 300;
+    const [dniFrontUrl, dniBackUrl, selfieUrl] = await Promise.all([
+      createTemporarySignedKycUrl(store.kycDniFrontUrl, TTL_SECONDS),
+      createTemporarySignedKycUrl(store.kycDniBackUrl, TTL_SECONDS),
+      createTemporarySignedKycUrl(store.kycSelfieUrl, TTL_SECONDS),
+      prisma.kycAuditLog.create({
+        data: {
+          storeId: store.id,
+          adminId: operatorId,
+          action: 'VIEW_EVIDENCE',
+          reason: 'Acceso temporal a evidencia documental KYC (TTL 5 min)',
+          ipAddress: extractClientIp(req),
+        },
+      }),
+    ]);
+
+    res.json({
+      storeId: store.id,
+      expiresInSeconds: TTL_SECONDS,
+      expiresAt: new Date(Date.now() + TTL_SECONDS * 1000).toISOString(),
+      dniFrontUrl,
+      dniBackUrl,
+      selfieUrl,
+    });
+  } catch (error) {
+    console.error('❌ [AdminKycController]: Error emitiendo URLs firmadas KYC:', error);
+    res.status(500).json({ error: 'Error interno al generar acceso temporal a documentos KYC.' });
+  }
+};
+
 export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { storeId } = req.params;
@@ -181,12 +259,18 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
     };
     const operatorId = req.userId;
 
+    if (!operatorId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+
     if (decision !== 'APPROVE' && decision !== 'REJECT') {
       res.status(400).json({ error: 'Decisión inválida. Debe ser APPROVE o REJECT.' });
       return;
     }
 
-    if (decision === 'REJECT' && (!reason || reason.trim().length < 5)) {
+    const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 500) : '';
+    if (decision === 'REJECT' && cleanReason.length < 5) {
       res.status(400).json({
         error: 'Debes indicar un motivo claro (mínimo 5 caracteres) para rechazar la verificación.',
       });
@@ -195,7 +279,10 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
 
     const store = await prisma.store.findUnique({
       where: { id: storeId },
-      include: {
+      select: {
+        id: true,
+        name: true,
+        ownerId: true,
         owner: { select: { id: true, name: true, email: true, dni: true } },
       },
     });
@@ -206,13 +293,14 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
     }
 
     const isApproved = decision === 'APPROVE';
+    const clientIp = extractClientIp(req);
 
     const updatedStore = await prisma.$transaction(async (tx) => {
       const primary = await tx.store.update({
         where: { id: storeId },
         data: {
           isMerchantVerified: isApproved,
-          ...(isApproved ? { kycFallbackReason: null } : {}),
+          ...(isApproved ? { kycFallbackReason: null } : { kycFallbackReason: cleanReason }),
         },
         select: {
           id: true,
@@ -235,43 +323,52 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
         });
       }
 
+      await tx.kycAuditLog.create({
+        data: {
+          storeId: store.id,
+          adminId: operatorId,
+          action: decision,
+          reason: cleanReason || (isApproved ? 'Verificación aprobada' : null),
+          ipAddress: clientIp,
+        },
+      });
+
       return primary;
     });
 
-    console.log(
-      `🛡️ [KYC_AUDIT]: Operador=${operatorId} | Store=${store.id} (${store.name}) | ` +
-        `Decision=${decision} | Motivo=${reason || 'Verificación aprobada'}`
-    );
-
     if (resend && store.owner.email) {
+      const safeStoreName = escapeHtml(store.name);
+      const safeOwnerName = escapeHtml(store.owner.name || store.name);
+      const safeReason = escapeHtml(cleanReason);
+
       const subject = isApproved
-        ? `✅ Tu tienda "${store.name}" fue verificada en Mission Vende`
-        : `⚠️ Revisión requerida en la verificación de "${store.name}"`;
+        ? `✅ Tu tienda "${store.name.slice(0, 80)}" fue verificada en Mission Vende`
+        : `⚠️ Revisión requerida en la verificación de "${store.name.slice(0, 80)}"`;
 
       const html = isApproved
         ? `
           <div style="font-family: Arial, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto;">
             <h2 style="color: #1a237e;">¡Tu comercio ya está verificado!</h2>
-            <p>Hola ${store.owner.name || store.name},</p>
-            <p>Nuestro equipo de cumplimiento validó la documentación de <strong>${store.name}</strong>.</p>
+            <p>Hola ${safeOwnerName},</p>
+            <p>Nuestro equipo de cumplimiento validó la documentación de <strong>${safeStoreName}</strong>.</p>
             <p>Ya contás con la insignia de comercio verificado y operación habilitada dentro del Fideicomiso Mission Vende.</p>
           </div>
         `
         : `
           <div style="font-family: Arial, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto;">
             <h2 style="color: #d50000;">Observación en tu verificación comercial</h2>
-            <p>Hola ${store.owner.name || store.name},</p>
-            <p>No pudimos aprobar la validación de <strong>${store.name}</strong> por el siguiente motivo:</p>
+            <p>Hola ${safeOwnerName},</p>
+            <p>No pudimos aprobar la validación de <strong>${safeStoreName}</strong> por el siguiente motivo:</p>
             <div style="background: #fef2f2; border-left: 4px solid #d50000; padding: 12px 16px; margin: 16px 0;">
-              ${reason}
+              ${safeReason}
             </div>
             <p>Corregí los datos o la captura del documento desde tu panel y volvé a solicitar la verificación.</p>
           </div>
         `;
 
-      resend.emails
+      void resend.emails
         .send({
-          from: 'Mission Vende Cumplimiento <onboarding@resend.dev>',
+          from: 'Mission Vende Cumplimiento <no-reply@missionvende.com>',
           to: store.owner.email,
           subject,
           html,
@@ -287,7 +384,7 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
       audit: {
         operatorId,
         decision,
-        reason: reason || null,
+        reason: cleanReason || null,
         timestamp: new Date().toISOString(),
       },
     });

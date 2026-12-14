@@ -4,6 +4,7 @@ import { authMiddleware, adminMiddleware } from '../middlewares/authMiddleware';
 import {
   getAdminOverview,
   getKycQueue,
+  getStoreKycSignedUrls,
   reviewStoreKyc,
 } from '../controllers/admin/adminKycController';
 import {
@@ -21,8 +22,9 @@ router.use(authMiddleware, adminMiddleware);
 // Resumen operativo
 router.get('/overview', getAdminOverview);
 
-// Task 59.1: Auditoría KYC Manual de Comercios
+// Task 59.1 / 65.3: Auditoría KYC Manual de Comercios con URLs firmadas temporales
 router.get('/kyc/queue', getKycQueue);
+router.get('/kyc/:storeId/evidence-urls', getStoreKycSignedUrls);
 router.patch('/kyc/:storeId/review', reviewStoreKyc);
 
 // Task 59.2: Mediador Fiduciario (Escrow) y Confirmación Logística Asistida

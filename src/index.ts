@@ -5,12 +5,13 @@ import cors from 'cors';
 import prisma from './lib/prisma';
 import { ensureMasterCategories } from './services/categorySeedService';
 
-// --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057 y #058) ---
+// --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057, #058 y #065) ---
 import { startEscrowDaemon } from './services/escrowDaemon';
 import { startSpatialInferenceDaemon } from './services/spatialInferenceDaemon';
 import { startSocialGraphDaemon } from './services/socialGraphDaemon';
 import { startIvitAnalyticsDaemon } from './services/ivitAnalyticsService';
 import { startStateLiquidityDaemon } from './services/stateLiquidityService';
+import { startPendingOrderExpiryDaemon } from './services/pendingOrderExpiryDaemon';
 
 // --- IMPORTAMOS MIDDLEWARE DE TELEMETRÍA (BRIEF #056) ---
 import { telemetryMiddleware } from './middlewares/telemetryMiddleware';
@@ -29,29 +30,31 @@ import bannerRoutes from './routes/bannerRoutes';
 import shippingRoutes from './routes/shippingRoutes';
 import adminRoutes from './routes/adminRoutes';
 import mpRoutes from './routes/mpRoutes';
+import legalRoutes from './routes/legalRoutes';
 
 dotenv.config();
 const app: Express = express();
 const PORT = process.env.PORT || 3001;
 
-// Configuración avanzada de CORS
-app.use(cors({
-  origin: function (origin, callback) {
-    if (!origin || origin.includes('localhost') || origin.includes('vercel.app')) {
-      callback(null, true);
-    } else {
-      callback(new Error('No permitido por CORS'));
-    }
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization']
-}));
+app.use(
+  cors({
+    origin: function (origin, callback) {
+      if (!origin || origin.includes('localhost') || origin.includes('vercel.app')) {
+        callback(null, true);
+      } else {
+        callback(new Error('No permitido por CORS'));
+      }
+    },
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+  })
+);
 
 // Webhooks crudos para validación criptográfica HMAC
 app.use('/api/transactions/webhook', express.raw({ type: 'application/json' }));
 app.use('/api/webhooks/mercadopago', express.raw({ type: 'application/json' }));
-app.use(express.json());
+app.use(express.json({ limit: '2mb' }));
 
 // --- TELEMETRÍA DE ENTORNO Y HARDWARE (NON-BLOCKING - BRIEF #056) ---
 app.use(telemetryMiddleware);
@@ -70,8 +73,9 @@ app.use('/api/banners', bannerRoutes);
 app.use('/api/shipping', shippingRoutes);
 app.use('/api/admin', adminRoutes);
 app.use('/api', mpRoutes);
+app.use('/api', legalRoutes);
 
-app.get('/', (req: Request, res: Response) => {
+app.get('/', (_req: Request, res: Response) => {
   res.send('✅ Servidor Mission Vende funcionando.');
 });
 
@@ -81,15 +85,15 @@ const startServer = async () => {
     await prisma.$connect();
     console.log('🗄️  [Prisma]: Conectado a PostgreSQL.');
 
-    // Sincronización idempotente de taxonomía multinivel (Brief #062C)
     await ensureMasterCategories(prisma);
 
-    // INICIAMOS LOS DAEMONS EN SEGUNDO PLANO (VENTANA NOCTURNA AISLADA)
+    // INICIAMOS LOS DAEMONS EN SEGUNDO PLANO
     startEscrowDaemon();
     startSpatialInferenceDaemon();
     startSocialGraphDaemon();
     startIvitAnalyticsDaemon();
     startStateLiquidityDaemon();
+    startPendingOrderExpiryDaemon();
 
     app.listen(PORT, () => {
       console.log(`🚀 [Servidor]: Corriendo en http://localhost:${PORT}`);
@@ -100,4 +104,4 @@ const startServer = async () => {
   }
 };
 
-startServer();
+void startServer();
