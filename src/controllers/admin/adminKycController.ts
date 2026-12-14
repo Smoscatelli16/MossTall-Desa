@@ -1,21 +1,9 @@
 // src/controllers/admin/adminKycController.ts
 import { Request, Response } from 'express';
 import { NeedSentimentLabel, Prisma, ShipmentStatus, TransactionState } from '@prisma/client';
-import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { createTemporarySignedKycUrl } from '../../services/kycStorageService';
-
-const RESEND_API_KEY = process.env.RESEND_API_KEY;
-const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
-
-const escapeHtml = (raw: string): string =>
-  raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
 
 const extractClientIp = (req: Request): string | null => {
   const forwarded = req.headers['x-forwarded-for'];
@@ -151,8 +139,6 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
       },
     });
 
-    // No exponemos URLs crudas del bucket privado en el listado masivo;
-    // el operador solicita URLs firmadas temporales bajo demanda con auditoría.
     const sanitizedStores = stores.map((store) => ({
       id: store.id,
       name: store.name,
@@ -191,10 +177,6 @@ export const getKycQueue = async (req: AuthRequest, res: Response): Promise<void
   }
 };
 
-/**
- * Task 65.3: Emite URLs firmadas temporales (TTL 5 min) exclusivamente para operadores ADMIN
- * y registra el acceso en el log inmutable KycAuditLog.
- */
 export const getStoreKycSignedUrls = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const storeId = String(req.params.storeId || '').trim();
@@ -283,7 +265,6 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
         id: true,
         name: true,
         ownerId: true,
-        owner: { select: { id: true, name: true, email: true, dni: true } },
       },
     });
 
@@ -295,6 +276,7 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
     const isApproved = decision === 'APPROVE';
     const clientIp = extractClientIp(req);
 
+    // TASK 65B.4: Se actualiza el estado KYC y la auditoría inmutable sin envío automático de correos
     const updatedStore = await prisma.$transaction(async (tx) => {
       const primary = await tx.store.update({
         where: { id: storeId },
@@ -336,50 +318,10 @@ export const reviewStoreKyc = async (req: AuthRequest, res: Response): Promise<v
       return primary;
     });
 
-    if (resend && store.owner.email) {
-      const safeStoreName = escapeHtml(store.name);
-      const safeOwnerName = escapeHtml(store.owner.name || store.name);
-      const safeReason = escapeHtml(cleanReason);
-
-      const subject = isApproved
-        ? `✅ Tu tienda "${store.name.slice(0, 80)}" fue verificada en Mission Vende`
-        : `⚠️ Revisión requerida en la verificación de "${store.name.slice(0, 80)}"`;
-
-      const html = isApproved
-        ? `
-          <div style="font-family: Arial, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto;">
-            <h2 style="color: #1a237e;">¡Tu comercio ya está verificado!</h2>
-            <p>Hola ${safeOwnerName},</p>
-            <p>Nuestro equipo de cumplimiento validó la documentación de <strong>${safeStoreName}</strong>.</p>
-            <p>Ya contás con la insignia de comercio verificado y operación habilitada dentro del Fideicomiso Mission Vende.</p>
-          </div>
-        `
-        : `
-          <div style="font-family: Arial, sans-serif; color: #0f172a; max-width: 600px; margin: 0 auto;">
-            <h2 style="color: #d50000;">Observación en tu verificación comercial</h2>
-            <p>Hola ${safeOwnerName},</p>
-            <p>No pudimos aprobar la validación de <strong>${safeStoreName}</strong> por el siguiente motivo:</p>
-            <div style="background: #fef2f2; border-left: 4px solid #d50000; padding: 12px 16px; margin: 16px 0;">
-              ${safeReason}
-            </div>
-            <p>Corregí los datos o la captura del documento desde tu panel y volvé a solicitar la verificación.</p>
-          </div>
-        `;
-
-      void resend.emails
-        .send({
-          from: 'Mission Vende Cumplimiento <no-reply@missionvende.com>',
-          to: store.owner.email,
-          subject,
-          html,
-        })
-        .catch((err) => console.error('Error enviando correo de auditoría KYC:', err));
-    }
-
     res.json({
       message: isApproved
-        ? 'Comercio verificado exitosamente.'
-        : 'Solicitud rechazada y notificación enviada al titular.',
+        ? 'Comercio verificado exitosamente. Su catálogo ya es visible al público.'
+        : 'Observación registrada en la tienda. El titular verá el motivo en su panel.',
       store: updatedStore,
       audit: {
         operatorId,

@@ -1,8 +1,22 @@
 // src/controllers/users/userProfileController.ts
 import { Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { fetchPublicProfileWithStoreMetrics } from '../../services/publicProfileService';
+
+const extractOptionalViewerId = (req: Request): string | null => {
+  const authHeader = req.headers.authorization;
+  const secret = process.env.JWT_SECRET;
+  if (!authHeader || !authHeader.startsWith('Bearer ') || !secret) return null;
+  try {
+    const token = authHeader.slice(7).trim();
+    const decoded = jwt.verify(token, secret) as { userId?: string };
+    return typeof decoded?.userId === 'string' ? decoded.userId : null;
+  } catch {
+    return null;
+  }
+};
 
 const normalizeArgentinePhone = (rawPhone: string): string | null => {
   let digits = String(rawPhone || '').replace(/\D/g, '');
@@ -339,10 +353,15 @@ export const getPublicProfile = async (req: Request, res: Response) => {
     const userId = String(req.params.userId || '').trim();
     if (!userId) return res.status(400).json({ error: 'Identificador de usuario inválido.' });
 
-    const publicProfile = await fetchPublicProfileWithStoreMetrics(userId);
+    const viewerId = extractOptionalViewerId(req);
+    const publicProfile = await fetchPublicProfileWithStoreMetrics(userId, viewerId);
     if (!publicProfile) return res.status(404).json({ error: 'Usuario no encontrado.' });
 
-    res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    if (viewerId && viewerId === userId) {
+      res.setHeader('Cache-Control', 'no-store');
+    } else {
+      res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=60');
+    }
     return res.json(publicProfile);
   } catch (error) {
     console.error('Error fetching public profile:', error);

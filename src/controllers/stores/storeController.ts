@@ -1,11 +1,26 @@
 // src/controllers/stores/storeController.ts
 import { Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
+import { PRE_KYC_MAX_LISTINGS } from './productController';
 
 const EXACT_22_DIGITS = /^\d{22}$/;
 const ALIAS_REGEX = /^[a-zA-Z0-9.-]{6,20}$/;
 const CURRENT_STORE_TERMS_VERSION = '1.0';
+
+const extractOptionalViewerId = (req: Request): string | null => {
+  const authHeader = req.headers.authorization;
+  const secret = process.env.JWT_SECRET;
+  if (!authHeader || !authHeader.startsWith('Bearer ') || !secret) return null;
+  try {
+    const token = authHeader.slice(7).trim();
+    const decoded = jwt.verify(token, secret) as { userId?: string };
+    return typeof decoded?.userId === 'string' ? decoded.userId : null;
+  } catch {
+    return null;
+  }
+};
 
 const slugifyStoreName = (value: string): string =>
   value
@@ -28,10 +43,6 @@ const cleanHttpUrl = (raw: unknown): string | null => {
   return /^https?:\/\/.+/i.test(trimmed) ? trimmed : null;
 };
 
-/**
- * Acepta tanto rutas relativas privadas ("kyc-private/uid/dni-front.jpg")
- * como URLs HTTPS válidas de Supabase Storage.
- */
 const cleanKycStorageReference = (raw: unknown): string | null => {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
@@ -87,11 +98,23 @@ const sanitizeStoreOwner = <T extends Record<string, any>>(store: T) => {
     ...safeStore
   } = store;
 
+  const hasSubmittedKycDocs = Boolean(kycDniFrontUrl && kycSelfieUrl);
+  const kycStatus: 'VERIFIED' | 'OBSERVED' | 'PENDING_REVIEW' | 'DRAFT_PREPARING' =
+    store.isMerchantVerified
+      ? 'VERIFIED'
+      : store.kycFallbackReason && hasSubmittedKycDocs
+        ? 'OBSERVED'
+        : hasSubmittedKycDocs
+          ? 'PENDING_REVIEW'
+          : 'DRAFT_PREPARING';
+
   return {
     ...safeStore,
     maskedCbuOrCvu: maskDigits(store.cbu || store.cvu),
     hasBankAccount: Boolean(store.cbu || store.cvu || store.alias),
-    hasKycDocuments: Boolean(kycDniFrontUrl && kycSelfieUrl),
+    hasKycDocuments: hasSubmittedKycDocs,
+    kycStatus,
+    preKycMaxListings: PRE_KYC_MAX_LISTINGS,
     isMpConnected: Boolean(store.mpCollectorId && mpAccessToken),
   };
 };
@@ -108,7 +131,9 @@ const splitCbuOrCvu = (raw?: string | null): { cbu: string | null; cvu: string |
 
 export const getStores = async (_req: Request, res: Response) => {
   try {
+    // TASK 65B.2: Solo exponer tiendas verificadas KYC en listados públicos
     const stores = await prisma.store.findMany({
+      where: { isMerchantVerified: true },
       take: 100,
       include: { owner: { select: { id: true, name: true, avatarUrl: true } } },
       orderBy: { createdAt: 'desc' },
@@ -125,12 +150,32 @@ export const getMyStores = async (req: AuthRequest, res: Response) => {
     const userId = req.userId;
     if (!userId) return res.status(401).json({ error: 'No autorizado.' });
 
-    const stores = await prisma.store.findMany({
-      where: { ownerId: userId },
-      take: 30,
-      orderBy: { createdAt: 'desc' },
-    });
-    res.json(stores.map(sanitizeStoreOwner));
+    const [stores, openDisputesCount] = await Promise.all([
+      prisma.store.findMany({
+        where: { ownerId: userId },
+        take: 30,
+        orderBy: { createdAt: 'desc' },
+        include: {
+          _count: {
+            select: { products: true },
+          },
+        },
+      }),
+      prisma.transaction.count({
+        where: { sellerId: userId, state: 'DISPUTED' },
+      }),
+    ]);
+
+    const hasVerifiedStore = stores.some((s) => s.isMerchantVerified);
+    const canInheritIdentityForNewStore = hasVerifiedStore && openDisputesCount === 0;
+
+    res.json(
+      stores.map((store) => ({
+        ...sanitizeStoreOwner(store),
+        productsCount: store._count.products,
+        canInheritIdentityForNewStore,
+      }))
+    );
   } catch (error) {
     console.error('Error al obtener mis tiendas:', error);
     res.status(500).json({ error: 'Error interno al cargar tus tiendas.' });
@@ -143,6 +188,8 @@ export const getStoreById = async (req: Request, res: Response) => {
     if (!rawIdentifier) {
       return res.status(400).json({ error: 'Identificador de tienda inválido.' });
     }
+
+    const viewerId = extractOptionalViewerId(req);
 
     const storeInclude = {
       address: {
@@ -182,7 +229,16 @@ export const getStoreById = async (req: Request, res: Response) => {
         orderBy: { createdAt: 'desc' as const },
         include: {
           category: { select: { id: true, name: true, slug: true } },
-          store: { select: { id: true, name: true, logoUrl: true, type: true, ownerId: true } },
+          store: {
+            select: {
+              id: true,
+              name: true,
+              logoUrl: true,
+              type: true,
+              ownerId: true,
+              isMerchantVerified: true,
+            },
+          },
         },
       },
     };
@@ -218,6 +274,19 @@ export const getStoreById = async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Tienda o perfil no encontrado.' });
     }
 
+    const isOwner = Boolean(viewerId && store.ownerId === viewerId);
+
+    // TASK 65B.2: Ocultar a terceros tiendas no verificadas; permitir vista previa privada al titular
+    if (!store.isMerchantVerified && !isOwner) {
+      return res.status(404).json({
+        error: 'Tienda no encontrada o pendiente de verificación comercial.',
+      });
+    }
+
+    if (isOwner && !store.isMerchantVerified) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+
     const storeSalesCount = await prisma.transaction.count({
       where: {
         sellerId: store.ownerId,
@@ -237,6 +306,7 @@ export const getStoreById = async (req: Request, res: Response) => {
 
     return res.status(200).json({
       ...sanitizeStorePublic(store),
+      isOwnerPreview: isOwner && !store.isMerchantVerified,
       effectiveRatingAverage,
       effectiveTotalReviews,
       effectiveTotalSales,
@@ -313,13 +383,14 @@ export const createStore = async (req: AuthRequest, res: Response) => {
       }
     }
 
+    // TASK 65B.3: Cada tienda debe registrar sus propios datos comerciales y cuenta de cobro
     if (!finalCbu && !finalCvu && !finalAlias) {
-      return res
-        .status(400)
-        .json({ error: 'Debes seleccionar una cuenta guardada o ingresar un CBU/CVU o Alias.' });
+      return res.status(400).json({
+        error: 'Debes configurar un medio o cuenta de cobro propia (CBU, CVU o Alias) para esta tienda.',
+      });
     }
 
-    const [user, priorVerifiedStore] = await Promise.all([
+    const [user, priorVerifiedStore, openDisputesCount] = await Promise.all([
       prisma.user.findUnique({
         where: { id: userId },
         select: { id: true, name: true, dni: true, termsAccepted: true },
@@ -329,12 +400,19 @@ export const createStore = async (req: AuthRequest, res: Response) => {
           ownerId: userId,
           isMerchantVerified: true,
         },
+        orderBy: { createdAt: 'asc' },
         select: {
           id: true,
           kycDniFrontUrl: true,
           kycDniBackUrl: true,
           kycSelfieUrl: true,
           kycSubmittedAt: true,
+        },
+      }),
+      prisma.transaction.count({
+        where: {
+          sellerId: userId,
+          state: 'DISPUTED',
         },
       }),
     ]);
@@ -344,21 +422,6 @@ export const createStore = async (req: AuthRequest, res: Response) => {
     const cleanDni = dni ? String(dni).replace(/\D/g, '') : null;
     if (cleanDni && (cleanDni.length < 7 || cleanDni.length > 8)) {
       return res.status(400).json({ error: 'El DNI debe tener entre 7 y 8 dígitos numéricos.' });
-    }
-
-    const validFrontRef = cleanKycStorageReference(kycDniFrontUrl);
-    const validBackRef = cleanKycStorageReference(kycDniBackUrl);
-    const validSelfieRef = cleanKycStorageReference(kycSelfieUrl);
-
-    const hasNewKycBundle = Boolean(validFrontRef && validSelfieRef);
-    const hasIdentityNumber = Boolean(user.dni || cleanDni);
-
-    if (!priorVerifiedStore && (!hasNewKycBundle || !hasIdentityNumber)) {
-      return res.status(403).json({
-        error: 'KYC_REQUIRED',
-        message:
-          'Por normativas de prevención de fraude y Fideicomiso, necesitamos validar tu identidad con foto de tu DNI y una selfie antes de abrir tu tienda.',
-      });
     }
 
     const validTypes = ['PRODUCT_STORE', 'SERVICE_PROFESSIONAL', 'DIGITAL_CREATOR'];
@@ -378,23 +441,39 @@ export const createStore = async (req: AuthRequest, res: Response) => {
       }
     }
 
-    const cleanedLogoUrl = cleanHttpUrl(logoUrl);
+    const validFrontRef = cleanKycStorageReference(kycDniFrontUrl);
+    const validBackRef = cleanKycStorageReference(kycDniBackUrl);
+    const validSelfieRef = cleanKycStorageReference(kycSelfieUrl);
 
-    // TASK 65.3: Nunca auto-aprobar desde flag de cliente (kycOcrPassed).
-    // Solo hereda verificación si el titular ya tiene otra tienda aprobada por un operador ADMIN.
-    const isVerifiedByPriorAdminApproval = Boolean(priorVerifiedStore && !hasNewKycBundle);
+    const hasNewKycBundle = Boolean(validFrontRef && validSelfieRef);
+    const hasVerifiedIdentityOnAccount = Boolean(user.dni || cleanDni);
+
+    // TASK 65B.3: Herencia de identidad personal solo si tiene tienda verificada previa,
+    // DNI acreditado y cero disputas abiertas; nunca mediante flags de cliente.
+    const canInheritVerification = Boolean(
+      priorVerifiedStore &&
+        hasVerifiedIdentityOnAccount &&
+        openDisputesCount === 0 &&
+        !hasNewKycBundle
+    );
+
     const finalFrontUrl = validFrontRef || priorVerifiedStore?.kycDniFrontUrl || null;
     const finalBackUrl = validBackRef || priorVerifiedStore?.kycDniBackUrl || null;
     const finalSelfieUrl = validSelfieRef || priorVerifiedStore?.kycSelfieUrl || null;
-    const finalFallbackReason = isVerifiedByPriorAdminApproval
+
+    const finalFallbackReason = canInheritVerification
       ? null
-      : typeof kycFallbackReason === 'string' && kycFallbackReason.trim()
-        ? kycFallbackReason.trim().slice(0, 240)
-        : 'Pendiente de revisión documental manual por cumplimiento.';
+      : hasNewKycBundle
+        ? typeof kycFallbackReason === 'string' && kycFallbackReason.trim()
+          ? kycFallbackReason.trim().slice(0, 240)
+          : null
+        : 'En preparación: cargá tu DNI y selfie para habilitar la visibilidad pública.';
+
     const finalSubmittedAt = hasNewKycBundle
       ? new Date()
-      : priorVerifiedStore?.kycSubmittedAt || new Date();
+      : priorVerifiedStore?.kycSubmittedAt || null;
 
+    const cleanedLogoUrl = cleanHttpUrl(logoUrl);
     const now = new Date();
     const clientIp = extractClientIp(req);
     const effectiveTermsAccepted = termsAccepted === false ? false : true;
@@ -435,7 +514,7 @@ export const createStore = async (req: AuthRequest, res: Response) => {
         });
       }
 
-      return tx.store.create({
+      const createdStore = await tx.store.create({
         data: {
           name: cleanName,
           description:
@@ -448,7 +527,7 @@ export const createStore = async (req: AuthRequest, res: Response) => {
           cvu: finalCvu,
           alias: finalAlias,
           ownerId: userId,
-          isMerchantVerified: isVerifiedByPriorAdminApproval,
+          isMerchantVerified: canInheritVerification,
           kycDniFrontUrl: finalFrontUrl,
           kycDniBackUrl: finalBackUrl,
           kycSelfieUrl: finalSelfieUrl,
@@ -460,11 +539,30 @@ export const createStore = async (req: AuthRequest, res: Response) => {
           acceptedIp: clientIp,
         },
       });
+
+      if (canInheritVerification && priorVerifiedStore) {
+        await tx.kycAuditLog.create({
+          data: {
+            storeId: createdStore.id,
+            adminId: 'SYSTEM_KYC_INHERITANCE',
+            action: 'INHERITED_VERIFICATION',
+            reason: `Identidad verificada heredada de tienda activa previa (${priorVerifiedStore.id}).`,
+            ipAddress: clientIp,
+          },
+        });
+      }
+
+      return createdStore;
     });
 
     return res.status(201).json({
       ...sanitizeStoreOwner(result),
-      kycReviewStatus: result.isMerchantVerified ? 'VERIFIED' : 'PENDING_MANUAL_REVIEW',
+      inheritedIdentity: canInheritVerification,
+      kycReviewStatus: result.isMerchantVerified
+        ? 'VERIFIED'
+        : hasNewKycBundle
+          ? 'PENDING_MANUAL_REVIEW'
+          : 'DRAFT_PREPARING',
     });
   } catch (error: any) {
     if (error?.code === 'P2002' && error?.meta?.target?.includes('dni')) {
@@ -491,15 +589,23 @@ export const updateStore = async (req: AuthRequest, res: Response) => {
       cbu,
       cvu,
       alias,
+      dni,
       bankAccountId,
       saveToWallet,
       bankAccountLabel,
       bankOrWallet,
       holderName,
       cuitOrDni,
+      kycDniFrontUrl,
+      kycDniBackUrl,
+      kycSelfieUrl,
     } = req.body;
 
-    const store = await prisma.store.findUnique({ where: { id } });
+    const [store, user] = await Promise.all([
+      prisma.store.findUnique({ where: { id } }),
+      prisma.user.findUnique({ where: { id: userId }, select: { id: true, dni: true } }),
+    ]);
+
     if (!store) return res.status(404).json({ error: 'Tienda no encontrada.' });
     if (store.ownerId !== userId) {
       return res.status(403).json({ error: 'No tienes permiso para editar esta tienda.' });
@@ -542,7 +648,32 @@ export const updateStore = async (req: AuthRequest, res: Response) => {
       }
     }
 
+    const cleanDni = dni ? String(dni).replace(/\D/g, '') : null;
+    if (cleanDni && (cleanDni.length < 7 || cleanDni.length > 8)) {
+      return res.status(400).json({ error: 'El DNI debe tener entre 7 y 8 dígitos numéricos.' });
+    }
+
+    const validFrontRef =
+      kycDniFrontUrl !== undefined ? cleanKycStorageReference(kycDniFrontUrl) : store.kycDniFrontUrl;
+    const validBackRef =
+      kycDniBackUrl !== undefined ? cleanKycStorageReference(kycDniBackUrl) : store.kycDniBackUrl;
+    const validSelfieRef =
+      kycSelfieUrl !== undefined ? cleanKycStorageReference(kycSelfieUrl) : store.kycSelfieUrl;
+
+    const isSubmittingNewKyc = Boolean(
+      (kycDniFrontUrl !== undefined || kycSelfieUrl !== undefined) &&
+        validFrontRef &&
+        validSelfieRef
+    );
+
     const updatedStore = await prisma.$transaction(async (tx) => {
+      if (user && !user.dni && cleanDni) {
+        await tx.user.update({
+          where: { id: userId },
+          data: { dni: cleanDni },
+        });
+      }
+
       if (!bankAccountId && saveToWallet && (nextCbu || nextCvu || nextAlias)) {
         const existingCount = await tx.bankAccount.count({ where: { userId } });
         await tx.bankAccount.create({
@@ -580,6 +711,15 @@ export const updateStore = async (req: AuthRequest, res: Response) => {
           cbu: nextCbu,
           cvu: nextCvu,
           alias: nextAlias,
+          kycDniFrontUrl: validFrontRef,
+          kycDniBackUrl: validBackRef,
+          kycSelfieUrl: validSelfieRef,
+          ...(isSubmittingNewKyc
+            ? {
+                kycSubmittedAt: new Date(),
+                kycFallbackReason: null,
+              }
+            : {}),
         },
       });
     });

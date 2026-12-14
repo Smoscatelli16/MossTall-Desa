@@ -1,7 +1,12 @@
 // src/services/publicProfileService.ts
 import prisma from '../lib/prisma';
 
-export const fetchPublicProfileWithStoreMetrics = async (userId: string) => {
+export const fetchPublicProfileWithStoreMetrics = async (
+  userId: string,
+  viewerUserId?: string | null
+) => {
+  const isOwnerViewingSelf = Boolean(viewerUserId && viewerUserId === userId);
+
   const [user, completedTransactions, storeLinkedReviews] = await Promise.all([
     prisma.user.findUnique({
       where: { id: userId },
@@ -44,6 +49,8 @@ export const fetchPublicProfileWithStoreMetrics = async (userId: string) => {
           },
         },
         stores: {
+          // TASK 65B.2: Terceros solo ven tiendas verificadas KYC; el propietario ve todas las suyas
+          where: isOwnerViewingSelf ? {} : { isMerchantVerified: true },
           orderBy: { createdAt: 'asc' },
           select: {
             id: true,
@@ -169,6 +176,7 @@ export const fetchPublicProfileWithStoreMetrics = async (userId: string) => {
 
     return {
       ...store,
+      isOwnerPreview: isOwnerViewingSelf && !store.isMerchantVerified,
       effectiveRatingAverage,
       effectiveTotalReviews,
       effectiveTotalSales,
@@ -182,6 +190,7 @@ export const fetchPublicProfileWithStoreMetrics = async (userId: string) => {
           name: store.name,
           logoUrl: store.logoUrl,
           type: store.type,
+          isMerchantVerified: store.isMerchantVerified,
         },
       })),
     };

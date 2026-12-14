@@ -1,5 +1,6 @@
 // src/controllers/stores/productController.ts
 import { Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
 import { DeliveryMode, ListingType, Prisma, ProductCondition } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
@@ -12,6 +13,25 @@ type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];
 const ALLOWED_DELIVERY_MODES: DeliveryMode[] = ['BOTH', 'DELIVERY_ONLY', 'PICKUP_ONLY'];
 const ALLOWED_LISTING_TYPES: ListingType[] = ['PRODUCTO', 'SERVICIO', 'INFOPRODUCTO'];
 const ALLOWED_CONDITIONS: ProductCondition[] = ['NUEVO', 'USADO', 'REACONDICIONADO'];
+
+const parsedPreKycLimit = Number(process.env.PRE_KYC_MAX_LISTINGS);
+export const PRE_KYC_MAX_LISTINGS =
+  Number.isFinite(parsedPreKycLimit) && parsedPreKycLimit >= 1
+    ? Math.floor(parsedPreKycLimit)
+    : 20;
+
+const extractOptionalViewerId = (req: Request): string | null => {
+  const authHeader = req.headers.authorization;
+  const secret = process.env.JWT_SECRET;
+  if (!authHeader || !authHeader.startsWith('Bearer ') || !secret) return null;
+  try {
+    const token = authHeader.slice(7).trim();
+    const decoded = jwt.verify(token, secret) as { userId?: string };
+    return typeof decoded?.userId === 'string' ? decoded.userId : null;
+  } catch {
+    return null;
+  }
+};
 
 const normalizeCurrency = (rawCurrency: unknown): ProductCurrency | null => {
   if (rawCurrency === undefined || rawCurrency === null || rawCurrency === '') return 'ARS';
@@ -47,6 +67,7 @@ const PUBLIC_PRODUCT_INCLUDE = {
       logoUrl: true,
       type: true,
       ownerId: true,
+      isMerchantVerified: true,
     },
   },
   category: {
@@ -75,7 +96,7 @@ const PUBLIC_PRODUCT_INCLUDE = {
   },
 } satisfies Prisma.ProductInclude;
 
-// --- PRODUCTOS PÚBLICOS (BÚSQUEDA CON TOLERANCIA A TIPEO, FILTROS Y PAGINACIÓN) ---
+// --- PRODUCTOS PÚBLICOS (SOLO TIENDAS VERIFICADAS KYC + BÚSQUEDA TOLERANTE A TIPEO) ---
 export const getPublicProducts = async (req: Request, res: Response) => {
   try {
     const {
@@ -94,9 +115,13 @@ export const getPublicProducts = async (req: Request, res: Response) => {
       currency,
     } = req.query;
 
+    // TASK 65B.2: Ningún listado o búsqueda pública expone productos de tiendas no verificadas
     const baseWhere: Prisma.ProductWhereInput = {
       status: 'DISPONIBLE',
       stock: { gt: 0 },
+      store: {
+        isMerchantVerified: true,
+      },
     };
 
     if (categoryId && String(categoryId).trim() !== '') {
@@ -245,7 +270,7 @@ export const getPublicProducts = async (req: Request, res: Response) => {
 
         if (isExplicitSort) {
           const sortedFuzzyProducts = await prisma.product.findMany({
-            where: { id: { in: matchedIds } },
+            where: { id: { in: matchedIds }, store: { isMerchantVerified: true } },
             orderBy,
             take,
             skip,
@@ -265,7 +290,7 @@ export const getPublicProducts = async (req: Request, res: Response) => {
         const pageIds = matchedIds.slice(skip, skip + take);
         const fetched = pageIds.length
           ? await prisma.product.findMany({
-              where: { id: { in: pageIds } },
+              where: { id: { in: pageIds }, store: { isMerchantVerified: true } },
               include: PUBLIC_PRODUCT_INCLUDE,
             })
           : [];
@@ -300,6 +325,8 @@ export const getPublicProducts = async (req: Request, res: Response) => {
 export const getProductDetail = async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
+    const viewerId = extractOptionalViewerId(req);
+
     const product = await prisma.product.findUnique({
       where: { id },
       include: {
@@ -309,6 +336,7 @@ export const getProductDetail = async (req: Request, res: Response) => {
             name: true,
             logoUrl: true,
             type: true,
+            ownerId: true,
             isMerchantVerified: true,
             ratingAverage: true,
             totalReviews: true,
@@ -380,6 +408,19 @@ export const getProductDetail = async (req: Request, res: Response) => {
 
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
 
+    const isOwner = Boolean(viewerId && product.store.ownerId === viewerId);
+
+    // TASK 65B.2: Ocultar a terceros publicaciones cuya tienda aún no completó verificación KYC
+    if (!product.store.isMerchantVerified && !isOwner) {
+      return res.status(404).json({
+        error: 'Producto no disponible o pendiente de verificación comercial.',
+      });
+    }
+
+    if (isOwner && !product.store.isMerchantVerified) {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+
     const [productSalesCount, storeSalesCount] = await Promise.all([
       prisma.transaction.count({
         where: { productId: product.id, state: 'FUNDS_RELEASED' },
@@ -429,6 +470,8 @@ export const getProductDetail = async (req: Request, res: Response) => {
       ...product,
       categoryBreadcrumb,
       soldCount: productSalesCount,
+      isOwnerPreview: isOwner && !product.store.isMerchantVerified,
+      visibilityStatus: product.store.isMerchantVerified ? 'PUBLIC' : 'HIDDEN_UNTIL_KYC',
       store: {
         ...safeStore,
         owner: safeOwner,
@@ -450,13 +493,32 @@ export const getProductDetail = async (req: Request, res: Response) => {
 export const getUserInventory = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
+
     const products = await prisma.product.findMany({
       where: { store: { ownerId: userId } },
-      take: 100,
+      take: 200,
       orderBy: { createdAt: 'desc' },
-      include: { store: { select: { name: true, type: true, logoUrl: true } } },
+      include: {
+        store: {
+          select: {
+            id: true,
+            name: true,
+            type: true,
+            logoUrl: true,
+            isMerchantVerified: true,
+          },
+        },
+      },
     });
-    return res.json(products);
+
+    const enriched = products.map((item) => ({
+      ...item,
+      visibilityStatus: item.store.isMerchantVerified ? 'PUBLIC' : 'HIDDEN_UNTIL_KYC',
+      preKycLimit: PRE_KYC_MAX_LISTINGS,
+    }));
+
+    return res.json(enriched);
   } catch (error) {
     console.error('Error cargando inventario:', error);
     return res.status(500).json({ error: 'Error al cargar tus productos.' });
@@ -503,14 +565,34 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'Modalidad de entrega no válida.' });
     }
 
-    const store = await prisma.store.findUnique({
-      where: { id: String(storeId) },
-      select: { id: true, ownerId: true, type: true },
-    });
+    const [store, currentStoreProductsCount] = await Promise.all([
+      prisma.store.findUnique({
+        where: { id: String(storeId) },
+        select: {
+          id: true,
+          ownerId: true,
+          type: true,
+          isMerchantVerified: true,
+        },
+      }),
+      prisma.product.count({
+        where: { storeId: String(storeId) },
+      }),
+    ]);
 
     if (!store) return res.status(404).json({ error: 'La tienda seleccionada no existe.' });
     if (store.ownerId !== userId) {
       return res.status(403).json({ error: 'No tienes permisos para publicar en esta tienda.' });
+    }
+
+    // TASK 65B.1: Tope de seguridad pre-KYC (hasta 20 publicaciones mientras isMerchantVerified === false)
+    if (!store.isMerchantVerified && currentStoreProductsCount >= PRE_KYC_MAX_LISTINGS) {
+      return res.status(403).json({
+        error: 'PRE_KYC_LIMIT_REACHED',
+        message: `Mientras tu tienda está en verificación KYC podés preparar hasta ${PRE_KYC_MAX_LISTINGS} publicaciones. Una vez aprobada tu identidad, podrás cargar publicaciones ilimitadas.`,
+        limit: PRE_KYC_MAX_LISTINGS,
+        currentCount: currentStoreProductsCount,
+      });
     }
 
     if (store.type === 'PRODUCT_STORE' && type !== 'PRODUCTO') {
@@ -566,7 +648,13 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
       },
     });
 
-    return res.status(201).json(newProduct);
+    return res.status(201).json({
+      ...newProduct,
+      visibilityStatus: store.isMerchantVerified ? 'PUBLIC' : 'HIDDEN_UNTIL_KYC',
+      preKycRemaining: store.isMerchantVerified
+        ? null
+        : Math.max(0, PRE_KYC_MAX_LISTINGS - (currentStoreProductsCount + 1)),
+    });
   } catch (error) {
     console.error('Error al crear producto:', error);
     return res.status(500).json({ error: 'Error interno al crear el producto.' });
