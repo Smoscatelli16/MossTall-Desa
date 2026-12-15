@@ -2,7 +2,7 @@
 import { Response } from 'express';
 import { MercadoPagoConfig, Preference, PaymentRefund } from 'mercadopago';
 import { Resend } from 'resend';
-import { Prisma } from '@prisma/client';
+import { Prisma, ShipmentStatus } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { bindService } from '../../services/bindService';
@@ -18,14 +18,205 @@ import {
   buildTransactionFinancialData,
   validateStateTransition,
 } from '../../utils/transactionState';
+import {
+  DELIVERY_PIN_LOCKOUT_MS,
+  MAX_DELIVERY_PIN_ATTEMPTS,
+  generateDeliveryPinMaterial,
+  revealBuyerDeliveryPin,
+  verifyDeliveryPinHash,
+} from '../../services/deliveryPinService';
+import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
-const PENDING_PRODUCT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas para transferencias o checkout estándar
+const PENDING_PRODUCT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
 
 const mpClient = new MercadoPagoConfig({ accessToken: MP_ACCESS_TOKEN });
 const refundClient = new PaymentRefund(mpClient);
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
+
+/**
+ * Helper compartido para validar el PIN de 4 dígitos contra fuerza bruta (máx 5 intentos / bloqueo 15 min)
+ * y ejecutar la transición atómica a DELIVERED + FUNDS_RELEASED.
+ */
+const executePinValidatedDelivery = async (params: {
+  transactionId: string;
+  actorId: string;
+  providedPin?: string;
+  requirePinWhenConfigured: boolean;
+}): Promise<
+  | { ok: true; status: number; body: Record<string, unknown> }
+  | { ok: false; status: number; body: Record<string, unknown> }
+> => {
+  const { transactionId, actorId, providedPin, requirePinWhenConfigured } = params;
+
+  const transaction = await prisma.transaction.findUnique({
+    where: { id: transactionId },
+    select: {
+      id: true,
+      buyerId: true,
+      sellerId: true,
+      state: true,
+      sellerPayout: true,
+      deliveryPinHash: true,
+      deliveryPinAttempts: true,
+      deliveryPinLockedUntil: true,
+      deliveryPinVerifiedAt: true,
+      seller: { select: { email: true } },
+      shipment: { select: { id: true, status: true } },
+    },
+  });
+
+  if (!transaction) {
+    return { ok: false, status: 404, body: { error: 'Transacción no encontrada.' } };
+  }
+
+  if (transaction.buyerId !== actorId && transaction.sellerId !== actorId) {
+    return { ok: false, status: 403, body: { error: 'Acceso denegado.' } };
+  }
+
+  if (!validateStateTransition(transaction.state, 'FUNDS_RELEASED')) {
+    return { ok: false, status: 409, body: { error: 'Estado inválido para confirmar entrega.' } };
+  }
+
+  const now = new Date();
+  const mustVerifyPin = Boolean(
+    requirePinWhenConfigured && transaction.deliveryPinHash && !transaction.deliveryPinVerifiedAt
+  );
+
+  if (mustVerifyPin) {
+    if (transaction.deliveryPinLockedUntil && transaction.deliveryPinLockedUntil > now) {
+      const remainingMin = Math.max(
+        1,
+        Math.ceil((transaction.deliveryPinLockedUntil.getTime() - now.getTime()) / 60_000)
+      );
+      return {
+        ok: false,
+        status: 429,
+        body: {
+          code: 'PIN_LOCKED',
+          error: `Demasiados intentos fallidos de PIN. Intentá nuevamente en ${remainingMin} minuto(s).`,
+        },
+      };
+    }
+
+    const cleanPin = typeof providedPin === 'string' || typeof providedPin === 'number'
+      ? String(providedPin).trim()
+      : '';
+
+    if (!/^\d{4}$/.test(cleanPin)) {
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          code: 'PIN_REQUIRED',
+          error: 'Debés ingresar el PIN de entrega de 4 dígitos del comprador.',
+        },
+      };
+    }
+
+    const isPinValid = verifyDeliveryPinHash(cleanPin, transaction.id, transaction.deliveryPinHash);
+
+    if (!isPinValid) {
+      const nextAttempts = transaction.deliveryPinAttempts + 1;
+      const reachedLimit = nextAttempts >= MAX_DELIVERY_PIN_ATTEMPTS;
+
+      await prisma.transaction.update({
+        where: { id: transaction.id },
+        data: {
+          deliveryPinAttempts: reachedLimit ? 0 : nextAttempts,
+          deliveryPinLockedUntil: reachedLimit
+            ? new Date(now.getTime() + DELIVERY_PIN_LOCKOUT_MS)
+            : null,
+        },
+      });
+
+      if (reachedLimit) {
+        return {
+          ok: false,
+          status: 429,
+          body: {
+            code: 'PIN_LOCKED',
+            error:
+              'Superaste el límite de 5 intentos fallidos. La validación de PIN quedó bloqueada por 15 minutos.',
+          },
+        };
+      }
+
+      const attemptsLeft = MAX_DELIVERY_PIN_ATTEMPTS - nextAttempts;
+      return {
+        ok: false,
+        status: 400,
+        body: {
+          code: 'PIN_INVALID',
+          error: `PIN incorrecto. Te quedan ${attemptsLeft} intento(s).`,
+          attemptsLeft,
+        },
+      };
+    }
+  }
+
+  const sellerPayoutNumber = new Prisma.Decimal(transaction.sellerPayout).toNumber();
+  const auditTag = mustVerifyPin ? `PIN_VERIFIED_BY_${actorId}` : actorId;
+
+  const updatedTx = await prisma.$transaction(async (tx) => {
+    if (transaction.shipment && transaction.shipment.status !== ShipmentStatus.DELIVERED) {
+      await tx.shipment.update({
+        where: { id: transaction.shipment.id },
+        data: {
+          status: ShipmentStatus.DELIVERED,
+          updatedAt: now,
+        },
+      });
+    }
+
+    return tx.transaction.update({
+      where: { id: transaction.id },
+      data: {
+        state: 'FUNDS_RELEASED',
+        deliveryPinAttempts: 0,
+        deliveryPinLockedUntil: null,
+        ...(mustVerifyPin ? { deliveryPinVerifiedAt: now } : {}),
+        updatedAt: now,
+        history: {
+          create: {
+            oldState: transaction.state,
+            newState: 'FUNDS_RELEASED',
+            actorId: auditTag,
+          },
+        },
+      },
+      select: {
+        id: true,
+        state: true,
+        deliveryPinVerifiedAt: true,
+        updatedAt: true,
+      },
+    });
+  });
+
+  if (resend && transaction.seller.email) {
+    void resend.emails
+      .send({
+        from: 'Mission Vende Pagos <no-reply@missionvende.com>',
+        to: transaction.seller.email,
+        subject: '💰 ¡Entrega confirmada! Fondos liberados en Mission Vende',
+        html: `<p>Se confirmó la entrega de la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong>${mustVerifyPin ? ' mediante PIN de seguridad' : ''}. Se liberaron $${sellerPayoutNumber.toLocaleString('es-AR')} a tu cuenta.</p>`,
+      })
+      .catch(console.error);
+  }
+
+  return {
+    ok: true,
+    status: 200,
+    body: {
+      message: mustVerifyPin
+        ? 'PIN validado correctamente. Entrega confirmada y fondos liberados.'
+        : 'Entrega confirmada y fondos liberados.',
+      transaction: updatedTx,
+    },
+  };
+};
 
 // 1. INIT TRANSACCIÓN BIFURCADA E INTELIGENTE
 export const createTransaction = async (req: AuthRequest, res: Response) => {
@@ -343,60 +534,58 @@ export const createDynamicCheckout = async (req: AuthRequest, res: Response) => 
   }
 };
 
-// 3. CONFIRMACIÓN DEL COMPRADOR
+// 3. CONFIRMACIÓN DE ENTREGA DEL COMPRADOR (Exige PIN si la orden física tiene PIN asignado)
 export const confirmDelivery = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
+  const providedPin = req.body?.pin;
 
   try {
-    const transaction = await prisma.transaction.findUnique({
+    const existing = await prisma.transaction.findUnique({
       where: { id },
-      select: {
-        id: true,
-        buyerId: true,
-        state: true,
-        sellerPayout: true,
-        seller: { select: { email: true } },
-      },
+      select: { buyerId: true },
     });
-    if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
-    if (transaction.buyerId !== userId) return res.status(403).json({ error: 'Acceso denegado.' });
-    if (!validateStateTransition(transaction.state, 'FUNDS_RELEASED')) {
-      return res.status(409).json({ error: 'Estado inválido.' });
+    if (!existing) return res.status(404).json({ error: 'Transacción no encontrada.' });
+    if (existing.buyerId !== userId) {
+      return res.status(403).json({ error: 'Solo el comprador puede usar esta confirmación.' });
     }
 
-    const sellerPayoutNumber = new Prisma.Decimal(transaction.sellerPayout).toNumber();
-
-    const updatedTx = await prisma.transaction.update({
-      where: { id },
-      data: {
-        state: 'FUNDS_RELEASED',
-        updatedAt: new Date(),
-        history: {
-          create: { oldState: transaction.state, newState: 'FUNDS_RELEASED', actorId: userId },
-        },
-      },
+    const result = await executePinValidatedDelivery({
+      transactionId: id,
+      actorId: userId,
+      providedPin,
+      requirePinWhenConfigured: true,
     });
 
-    if (resend && transaction.seller.email) {
-      void resend.emails
-        .send({
-          from: 'Mission Vende Pagos <no-reply@missionvende.com>',
-          to: transaction.seller.email,
-          subject: '💰 ¡Venta Completada! Fondos en camino',
-          html: `<p>El comprador ha confirmado la entrega. Transferimos $${sellerPayoutNumber.toLocaleString('es-AR')} a tu cuenta.</p>`,
-        })
-        .catch(console.error);
-    }
-
-    return res.json({ message: 'Entrega confirmada.', transaction: updatedTx });
+    return res.status(result.status).json(result.body);
   } catch (error) {
     console.error('Error confirmando entrega:', error);
     return res.status(500).json({ error: 'Error interno.' });
   }
 };
 
-// 4. LIBERACIÓN DE FONDOS
+// 3.1 VERIFICACIÓN DE PIN DE ENTREGA DE 4 DÍGITOS (Task 66.2 — Vendedor en retiro/entrega o Comprador)
+export const verifyDeliveryPin = async (req: AuthRequest, res: Response) => {
+  const { id } = req.params;
+  const userId = req.userId as string;
+  const providedPin = req.body?.pin;
+
+  try {
+    const result = await executePinValidatedDelivery({
+      transactionId: id,
+      actorId: userId,
+      providedPin,
+      requirePinWhenConfigured: true,
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error('Error verificando PIN de entrega:', error);
+    return res.status(500).json({ error: 'Error interno al validar el PIN de entrega.' });
+  }
+};
+
+// 4. LIBERACIÓN DE FONDOS (Exige PIN verificado si corresponde)
 export const releaseFunds = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
@@ -410,6 +599,8 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
         sellerId: true,
         state: true,
         sellerPayout: true,
+        deliveryPinHash: true,
+        deliveryPinVerifiedAt: true,
         seller: { select: { email: true } },
         product: { select: { store: { select: { cvu: true, cbu: true } } } },
       },
@@ -421,6 +612,13 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
     }
     if (!validateStateTransition(transaction.state, 'FUNDS_RELEASED')) {
       return res.status(409).json({ error: 'Estado inválido.' });
+    }
+
+    if (transaction.deliveryPinHash && !transaction.deliveryPinVerifiedAt) {
+      return res.status(403).json({
+        code: 'PIN_REQUIRED',
+        error: 'Se requiere validar el PIN de entrega de 4 dígitos antes de liberar los fondos.',
+      });
     }
 
     const targetCvuCbu = transaction.product?.store?.cvu || transaction.product?.store?.cbu;
@@ -437,7 +635,10 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
     );
 
     if (!transferResult.success) {
-      console.error(`❌ [TransactionController]: Fallo BIND releaseFunds tx ${transaction.id}:`, transferResult.error);
+      console.error(
+        `❌ [TransactionController]: Fallo BIND releaseFunds tx ${transaction.id}:`,
+        transferResult.error
+      );
       return res.status(502).json({ error: 'Error al procesar la transferencia bancaria.' });
     }
 
@@ -470,7 +671,7 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 5. CANCELACIÓN (Restaura cantidad exacta reservada y limpia reservedUntil)
+// 5. CANCELACIÓN (Restaura cantidad exacta reservada y usa token OAuth de tienda en reembolso MP)
 export const cancelTransaction = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
@@ -487,7 +688,7 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
         mercadoPagoId: true,
         targetNetAmount: true,
         productId: true,
-        product: { select: { type: true, price: true } },
+        product: { select: { type: true, price: true, storeId: true } },
       },
     });
     if (!transaction) return res.status(404).json({ error: 'Transacción no encontrada.' });
@@ -506,13 +707,26 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
 
     if (transaction.paymentGateway === 'MERCADO_PAGO' && transaction.mercadoPagoId) {
       try {
-        const idempotencyKey = `refund_cancel_${transaction.id}_${Date.now()}`;
-        await refundClient.create({
+        let activeRefundClient = refundClient;
+        if (transaction.product?.storeId) {
+          const storeToken = await ensureValidStoreMpAccessToken(transaction.product.storeId);
+          if (storeToken) {
+            activeRefundClient = new PaymentRefund(
+              new MercadoPagoConfig({ accessToken: storeToken.accessToken })
+            );
+          }
+        }
+
+        const idempotencyKey = `refund_cancel_${transaction.id}`;
+        await activeRefundClient.create({
           payment_id: transaction.mercadoPagoId,
           requestOptions: { idempotencyKey },
         });
       } catch (mpError: any) {
-        console.error(`❌ [TransactionController]: Fallo MP refund cancel tx ${transaction.id}:`, mpError?.message);
+        console.error(
+          `❌ [TransactionController]: Fallo MP refund cancel tx ${transaction.id}:`,
+          mpError?.message
+        );
         return res.status(502).json({ error: 'Error procesando el reembolso en Mercado Pago.' });
       }
     }
@@ -571,7 +785,7 @@ export const deleteTransaction = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 7. POLLING POR ID
+// 7. POLLING / DETALLE POR ID (PIN visible EXCLUSIVAMENTE para el comprador — Task 66.2)
 export const getTransactionById = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
@@ -579,14 +793,46 @@ export const getTransactionById = async (req: AuthRequest, res: Response) => {
 
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: {
+      select: {
+        id: true,
+        buyerId: true,
+        sellerId: true,
+        productId: true,
+        serviceId: true,
+        state: true,
+        paymentGateway: true,
+        amount: true,
+        grossAmount: true,
+        platformFee: true,
+        sellerPayout: true,
+        sellerFinalAmount: true,
+        isReverseMarket: true,
+        reservedUntil: true,
+        deliveryPinHash: true,
+        deliveryPinEncrypted: true,
+        deliveryPinVerifiedAt: true,
+        createdAt: true,
+        updatedAt: true,
         product: {
           select: {
             id: true,
             title: true,
             price: true,
             currency: true,
+            type: true,
+            deliveryMode: true,
             storeId: true,
+          },
+        },
+        shipment: {
+          select: {
+            id: true,
+            status: true,
+            trackingNumber: true,
+            dispatchStatus: true,
+            distanceKm: true,
+            shippingCost: true,
+            estimatedDelivery: true,
           },
         },
       },
@@ -597,14 +843,33 @@ export const getTransactionById = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'No tienes permiso para ver esta transacción.' });
     }
 
-    return res.json(transaction);
+    const isBuyer = transaction.buyerId === userId;
+    const requiresDeliveryPin = Boolean(
+      transaction.deliveryPinHash && !transaction.deliveryPinVerifiedAt
+    );
+
+    const buyerOnlyPin =
+      isBuyer &&
+      (transaction.state === 'PAID_HELD' || transaction.state === 'DELIVERY_CONFIRMED') &&
+      !transaction.deliveryPinVerifiedAt
+        ? revealBuyerDeliveryPin(transaction.deliveryPinEncrypted)
+        : null;
+
+    const { deliveryPinHash, deliveryPinEncrypted, ...safeTx } = transaction;
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.json({
+      ...safeTx,
+      requiresDeliveryPin,
+      deliveryPin: buyerOnlyPin, // null para vendedor o estados cerrados
+    });
   } catch (error) {
     console.error('Error obteniendo transacción por ID:', error);
     return res.status(500).json({ error: 'Error interno del servidor.' });
   }
 };
 
-// 8. ATAJO DE TESTING (bloqueado en producción)
+// 8. ATAJO DE TESTING (bloqueado en producción — genera PIN si es producto físico)
 export const simulatePayment = async (req: AuthRequest, res: Response) => {
   if (process.env.NODE_ENV === 'production') {
     return res.status(403).json({ error: 'Operación no permitida en producción.' });
@@ -612,9 +877,30 @@ export const simulatePayment = async (req: AuthRequest, res: Response) => {
 
   try {
     const { id } = req.params;
+    const existing = await prisma.transaction.findUnique({
+      where: { id },
+      select: { id: true, deliveryPinHash: true, product: { select: { type: true } } },
+    });
+    if (!existing) return res.status(404).json({ error: 'Transacción no encontrada.' });
+
+    const pinMaterial =
+      existing.product?.type === 'PRODUCTO' && !existing.deliveryPinHash
+        ? generateDeliveryPinMaterial(existing.id)
+        : null;
+
     const tx = await prisma.transaction.update({
       where: { id },
-      data: { state: 'PAID_HELD', reservedUntil: null },
+      data: {
+        state: 'PAID_HELD',
+        reservedUntil: null,
+        ...(pinMaterial
+          ? {
+              deliveryPinHash: pinMaterial.deliveryPinHash,
+              deliveryPinEncrypted: pinMaterial.deliveryPinEncrypted,
+            }
+          : {}),
+      },
+      select: { id: true, state: true, updatedAt: true },
     });
     return res.json({ message: 'Pago simulado OK', transaction: tx });
   } catch (error) {

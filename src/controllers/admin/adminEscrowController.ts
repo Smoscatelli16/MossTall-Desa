@@ -9,6 +9,8 @@ import { bindService } from '../../services/bindService';
 import { restoreProductStock } from '../../services/stockService';
 import { inferOrderQuantityFromAmounts } from '../../utils/orderQuantity';
 import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
+import { extractRequestIp, recordAdminAuditLog } from '../../services/adminAuditService';
+import { dispatchShipmentToNeoMandados } from '../../services/neoMandadosDispatchService';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
@@ -88,6 +90,7 @@ export const getEscrowOperations = async (req: AuthRequest, res: Response): Prom
         sellerFinalAmount: true,
         mercadoPagoId: true,
         isReverseMarket: true,
+        deliveryPinVerifiedAt: true,
         createdAt: true,
         updatedAt: true,
         buyer: {
@@ -118,6 +121,9 @@ export const getEscrowOperations = async (req: AuthRequest, res: Response): Prom
             id: true,
             status: true,
             trackingNumber: true,
+            dispatchStatus: true,
+            dispatchAttempts: true,
+            dispatchLastError: true,
             distanceKm: true,
             shippingCost: true,
             estimatedDelivery: true,
@@ -201,6 +207,11 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       confirmOperatorAction?: boolean;
     };
     const operatorId = req.userId;
+
+    if (!operatorId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
 
     if (!confirmOperatorAction) {
       res.status(400).json({
@@ -355,8 +366,10 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       }
     }
 
-    const cleanNote = note ? ` | Nota: ${note.trim().slice(0, 140)}` : '';
-    const actorAudit = `${forensicTag}${cleanNote}`.slice(0, 240);
+    const cleanNoteText = note ? note.trim().slice(0, 500) : null;
+    const cleanNoteSuffix = cleanNoteText ? ` | Nota: ${cleanNoteText.slice(0, 140)}` : '';
+    const actorAudit = `${forensicTag}${cleanNoteSuffix}`.slice(0, 240);
+    const clientIp = extractRequestIp(req);
 
     const restoredQty =
       action === 'REFUNDED' && transaction.product
@@ -374,6 +387,7 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
               oldState: transaction.state,
               newState: action,
               actorId: actorAudit,
+              ipAddress: clientIp,
             },
           },
         },
@@ -387,6 +401,20 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       ) {
         await restoreProductStock(transaction.productId, restoredQty, tx);
       }
+
+      await recordAdminAuditLog(
+        {
+          adminId: operatorId,
+          action: action === 'FUNDS_RELEASED' ? 'ESCROW_RELEASE' : 'ESCROW_REFUND',
+          entityType: 'TRANSACTION',
+          entityId: transaction.id,
+          oldState: transaction.state,
+          newState: action,
+          note: cleanNoteText || forensicTag,
+          ipAddress: clientIp,
+        },
+        tx
+      );
 
       return updated;
     });
@@ -439,9 +467,24 @@ export const confirmAssistedShipmentDelivery = async (
     };
     const operatorId = req.userId;
 
+    if (!operatorId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+
     if (!confirmOperatorAction) {
       res.status(400).json({
         error: 'Debes confirmar explícitamente la recepción logística antes de ejecutar el cierre.',
+      });
+      return;
+    }
+
+    // TASK 66.2: Liberación asistida sin PIN solo para casos excepcionales con nota obligatoria
+    const cleanNote = typeof note === 'string' ? note.trim().slice(0, 500) : '';
+    if (cleanNote.length < 10) {
+      res.status(400).json({
+        error:
+          'Debés ingresar una nota obligatoria (mínimo 10 caracteres) justificando el cierre asistido sin PIN.',
       });
       return;
     }
@@ -516,8 +559,8 @@ export const confirmAssistedShipmentDelivery = async (
       ? TransactionState.FUNDS_RELEASED
       : shipment.transaction.state;
 
-    const cleanNote = note ? ` | ${note.trim().slice(0, 100)}` : '';
-    const actorAudit = `${payoutTag}${cleanNote}`.slice(0, 240);
+    const actorAudit = `${payoutTag} | ${cleanNote.slice(0, 100)}`.slice(0, 240);
+    const clientIp = extractRequestIp(req);
 
     const result = await prisma.$transaction(async (tx) => {
       const updatedShipment = await tx.shipment.update({
@@ -538,10 +581,25 @@ export const confirmAssistedShipmentDelivery = async (
               oldState: shipment.transaction.state,
               newState: nextTxState,
               actorId: actorAudit,
+              ipAddress: clientIp,
             },
           },
         },
       });
+
+      await recordAdminAuditLog(
+        {
+          adminId: operatorId,
+          action: 'ASSISTED_DELIVERY',
+          entityType: 'SHIPMENT',
+          entityId: shipment.id,
+          oldState: `${shipment.status}/${shipment.transaction.state}`,
+          newState: `${ShipmentStatus.DELIVERED}/${nextTxState}`,
+          note: cleanNote,
+          ipAddress: clientIp,
+        },
+        tx
+      );
 
       return { updatedShipment, updatedTransaction };
     });
@@ -567,5 +625,75 @@ export const confirmAssistedShipmentDelivery = async (
   } catch (error) {
     console.error('❌ [AdminEscrowController]: Error en confirmAssistedShipmentDelivery:', error);
     res.status(500).json({ error: 'Error interno al confirmar la entrega asistida.' });
+  }
+};
+
+// TASK 66.1: Reintento administrativo explícito de despacho hacia Neo Mandados
+export const retryShipmentDispatch = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const { shipmentId } = req.params;
+    const operatorId = req.userId;
+
+    if (!operatorId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+
+    const shipment = await prisma.shipment.findUnique({
+      where: { id: shipmentId },
+      select: {
+        id: true,
+        transactionId: true,
+        dispatchStatus: true,
+        transaction: { select: { state: true } },
+      },
+    });
+
+    if (!shipment) {
+      res.status(404).json({ error: 'Envío no encontrado.' });
+      return;
+    }
+
+    if (
+      shipment.transaction.state !== TransactionState.PAID_HELD &&
+      shipment.transaction.state !== TransactionState.DELIVERY_CONFIRMED
+    ) {
+      res.status(409).json({
+        error: `Solo se puede reintentar despacho en órdenes acreditadas (estado actual: ${shipment.transaction.state}).`,
+      });
+      return;
+    }
+
+    const outcome = await dispatchShipmentToNeoMandados(shipment.transactionId);
+
+    await recordAdminAuditLog({
+      adminId: operatorId,
+      action: 'DISPATCH_RETRY',
+      entityType: 'SHIPMENT',
+      entityId: shipment.id,
+      oldState: shipment.dispatchStatus,
+      newState: outcome.dispatchStatus,
+      note: outcome.ok
+        ? `Despacho confirmado. Tracking: ${outcome.trackingNumber || 'N/A'}`
+        : `Reintento fallido: ${outcome.errorMessage || 'Error desconocido'}`,
+      ipAddress: extractRequestIp(req),
+    });
+
+    if (!outcome.ok) {
+      res.status(502).json({
+        error: 'El reintento de despacho a Neo Mandados falló nuevamente.',
+        dispatchStatus: outcome.dispatchStatus,
+      });
+      return;
+    }
+
+    res.json({
+      message: 'Despacho a Neo Mandados procesado con éxito.',
+      dispatchStatus: outcome.dispatchStatus,
+      trackingNumber: outcome.trackingNumber,
+    });
+  } catch (error) {
+    console.error('❌ [AdminEscrowController]: Error en retryShipmentDispatch:', error);
+    res.status(500).json({ error: 'Error interno al reintentar el despacho logístico.' });
   }
 };

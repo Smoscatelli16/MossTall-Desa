@@ -5,28 +5,35 @@ import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { calculateCheckoutAmounts, round2 } from '../../utils/checkoutCalculator';
-import { createOrder } from '../../services/neoMandadosService';
 import { MAX_QUANTITY_PER_ORDER, parseOrderQuantity } from '../../utils/orderQuantity';
 import {
-  calculateHaversineShipping,
+  calculateRoadAwareShipping,
+  validateNeoMandadosCoverage,
   validateProductDeliveryMode,
 } from '../../utils/shippingCalculator';
 import { reserveProductStockAtomic, restoreProductStock } from '../../services/stockService';
 import { buildTransactionFinancialData } from '../../utils/transactionState';
 import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
+import { generateDeliveryPinMaterial } from '../../services/deliveryPinService';
+import { dispatchShipmentToNeoMandados } from '../../services/neoMandadosDispatchService';
 
-const BRICK_RESERVATION_TTL_MS = 30 * 60 * 1000; // 30 minutos para completar el Brick
+const BRICK_RESERVATION_TTL_MS = 30 * 60 * 1000;
 
 export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
+    const buyerId = req.userId;
     const {
       productId,
       quantity = 1,
+      deliveryType,
+      addressId,
       shippingCost = 0,
       applyGatewaySurcharge = false,
     } = req.body as {
       productId?: string;
       quantity?: number;
+      deliveryType?: 'DELIVERY' | 'PICKUP';
+      addressId?: string;
       shippingCost?: number;
       applyGatewaySurcharge?: boolean;
     };
@@ -43,12 +50,19 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
         price: true,
         stock: true,
         type: true,
+        deliveryMode: true,
         store: {
           select: {
             id: true,
             name: true,
             mpCollectorId: true,
             mpAccessToken: true,
+            address: {
+              select: {
+                latitude: true,
+                longitude: true,
+              },
+            },
           },
         },
       },
@@ -66,7 +80,57 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
     }
 
     const safeShipping = Number(shippingCost);
-    const validShipping = Number.isFinite(safeShipping) && safeShipping >= 0 ? safeShipping : 0;
+    let validShipping = Number.isFinite(safeShipping) && safeShipping >= 0 ? safeShipping : 0;
+    let distanceKm: number | null = null;
+    let coverageInfo: {
+      covered: boolean;
+      message?: string;
+      allowsPickupFallback: boolean;
+    } = {
+      covered: true,
+      allowsPickupFallback: product.deliveryMode !== 'DELIVERY_ONLY',
+    };
+
+    if (deliveryType === 'DELIVERY' && product.type === 'PRODUCTO' && addressId && buyerId) {
+      const destAddress = await prisma.address.findFirst({
+        where: { id: String(addressId), userId: buyerId },
+        select: { latitude: true, longitude: true },
+      });
+
+      const originAddress = product.store.address;
+      if (
+        destAddress?.latitude &&
+        destAddress?.longitude &&
+        originAddress?.latitude &&
+        originAddress?.longitude
+      ) {
+        const cov = validateNeoMandadosCoverage(
+          originAddress.latitude,
+          originAddress.longitude,
+          destAddress.latitude,
+          destAddress.longitude
+        );
+
+        if (!cov.covered) {
+          coverageInfo = {
+            covered: false,
+            message: cov.message,
+            allowsPickupFallback: product.deliveryMode !== 'DELIVERY_ONLY',
+          };
+          validShipping = 0;
+        } else {
+          const roadQuote = await calculateRoadAwareShipping(
+            originAddress.latitude,
+            originAddress.longitude,
+            destAddress.latitude,
+            destAddress.longitude
+          );
+          validShipping = roadQuote.shippingCost;
+          distanceKm = roadQuote.distanceKm;
+        }
+      }
+    }
+
     const subtotal = round2(product.price * qtyCheck.quantity);
 
     const validMpToken =
@@ -85,6 +149,8 @@ export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): P
       quantity: qtyCheck.quantity,
       unitPrice: product.price,
       subtotal,
+      distanceKm,
+      coverage: coverageInfo,
       maxQuantity:
         product.type === 'PRODUCTO' ? Math.min(product.stock, MAX_QUANTITY_PER_ORDER) : 1,
       isMpSplitEnabled: Boolean(validMpToken),
@@ -239,7 +305,23 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
         return;
       }
 
-      const calc = calculateHaversineShipping(
+      const coverage = validateNeoMandadosCoverage(
+        originAddress.latitude,
+        originAddress.longitude,
+        destAddress.latitude,
+        destAddress.longitude
+      );
+
+      if (!coverage.covered) {
+        res.status(422).json({
+          error: 'OUT_OF_COVERAGE_AREA',
+          message: coverage.message,
+          allowsPickupFallback: product.deliveryMode !== 'DELIVERY_ONLY',
+        });
+        return;
+      }
+
+      const calc = await calculateRoadAwareShipping(
         originAddress.latitude,
         originAddress.longitude,
         destAddress.latitude,
@@ -290,6 +372,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
           data: {
             transactionId: newTx.id,
             status: 'PENDING',
+            dispatchStatus: 'DISPATCH_PENDING',
             originAddressId,
             destinationAddressId,
             distanceKm,
@@ -346,6 +429,9 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
     const mpPaymentId = mpResult.id ? String(mpResult.id) : null;
 
     if (mpStatus === 'approved' && mpPaymentId) {
+      const pinMaterial =
+        product.type === 'PRODUCTO' ? generateDeliveryPinMaterial(createdTx.id) : null;
+
       const updatedTx = await prisma.$transaction(async (tx) => {
         const current = await tx.transaction.findUnique({ where: { id: createdTx.id } });
         if (!current || current.state === 'PAID_HELD') return current;
@@ -356,6 +442,12 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
             state: 'PAID_HELD',
             mercadoPagoId: mpPaymentId,
             reservedUntil: null,
+            ...(pinMaterial && !current.deliveryPinHash
+              ? {
+                  deliveryPinHash: pinMaterial.deliveryPinHash,
+                  deliveryPinEncrypted: pinMaterial.deliveryPinEncrypted,
+                }
+              : {}),
             history: {
               create: {
                 oldState: current.state,
@@ -368,39 +460,9 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
       });
 
       if (deliveryType === 'DELIVERY') {
-        const shipment = await prisma.shipment.findUnique({
-          where: { transactionId: createdTx.id },
-          include: { originAddress: true, destinationAddress: true },
-        });
-        if (shipment && shipment.originAddress.latitude && shipment.destinationAddress.latitude) {
-          void createOrder({
-            pickup: {
-              lat: shipment.originAddress.latitude,
-              lng: shipment.originAddress.longitude!,
-              address: `${shipment.originAddress.street} ${shipment.originAddress.number ?? ''}`.trim(),
-            },
-            dropoff: {
-              lat: shipment.destinationAddress.latitude,
-              lng: shipment.destinationAddress.longitude!,
-              address: `${shipment.destinationAddress.street} ${shipment.destinationAddress.number ?? ''}`.trim(),
-            },
-            reference: createdTx.id,
-          })
-            .then(async (neoRes) => {
-              if (neoRes.success && neoRes.trackingNumber) {
-                await prisma.shipment.update({
-                  where: { id: shipment.id },
-                  data: {
-                    status: 'READY_FOR_PICKUP',
-                    trackingNumber: neoRes.trackingNumber,
-                  },
-                });
-              }
-            })
-            .catch((e) =>
-              console.error('⚠️ Error silencioso despachando Neo Mandados post-Brick:', e)
-            );
-        }
+        void dispatchShipmentToNeoMandados(createdTx.id).catch((e) =>
+          console.error('⚠️ Error desacoplado despachando Neo Mandados post-Brick:', e)
+        );
       }
 
       res.status(201).json({

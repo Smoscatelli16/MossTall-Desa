@@ -7,6 +7,7 @@ import {
   cancelTransaction,
   deleteTransaction,
   confirmDelivery,
+  verifyDeliveryPin,
   getTransactionById,
   simulatePayment,
 } from '../controllers/commerce/transactionController';
@@ -17,28 +18,38 @@ import {
 } from '../controllers/commerce/disputeController';
 import { handlePaymentWebhook } from '../controllers/commerce/webhookController';
 import { authMiddleware, adminMiddleware } from '../middlewares/authMiddleware';
+import { createRateLimiter } from '../middlewares/rateLimitMiddleware';
 
 const router = Router();
 
+const deliveryPinLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 8,
+  keyPrefix: 'delivery_pin_verify',
+  keyExtractor: (req) => String(req.params.id || '').trim() || null,
+  errorMessage: 'Demasiados intentos de validación de PIN. Esperá unos minutos.',
+});
+
 // --- RUTAS DE ADMINISTRACIÓN ---
 router.get('/disputes', authMiddleware, adminMiddleware, getDisputes);
+router.patch('/:id/resolve-dispute', authMiddleware, adminMiddleware, resolveDispute);
 
 // --- RUTAS PROTEGIDAS (Requieren Login) ---
 router.post('/', authMiddleware, createTransaction);
 router.post('/:id/checkout-dynamic', authMiddleware, createDynamicCheckout);
 
-router.patch('/:id/confirm-delivery', authMiddleware, confirmDelivery);
+router.post('/:id/verify-pin', authMiddleware, deliveryPinLimiter, verifyDeliveryPin);
+router.patch('/:id/confirm-delivery', authMiddleware, deliveryPinLimiter, confirmDelivery);
 router.patch('/:id/release', authMiddleware, releaseFunds);
 router.patch('/:id/dispute', authMiddleware, disputeTransaction);
-router.patch('/:id/resolve-dispute', authMiddleware, adminMiddleware, resolveDispute);
 router.patch('/:id/cancel', authMiddleware, cancelTransaction);
 
-// Atajo de Testing
+// Atajo de Testing (bloqueado en producción dentro del controlador)
 router.patch('/:id/simulate-payment', authMiddleware, simulatePayment);
 
 router.delete('/:id', authMiddleware, deleteTransaction);
 
-// Endpoint para traer detalles de la Tx y Polling (Brief #031)
+// Detalle de la Tx y Polling (incluye PIN solo para comprador)
 router.get('/:id', authMiddleware, getTransactionById);
 
 // --- RUTAS PÚBLICAS (Webhooks) ---

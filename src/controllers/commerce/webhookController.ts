@@ -4,16 +4,17 @@ import crypto from 'crypto';
 import { MercadoPagoConfig, Payment } from 'mercadopago';
 import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
-import { createOrder } from '../../services/neoMandadosService';
 import { validateStateTransition } from '../../utils/transactionState';
 import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
+import { generateDeliveryPinMaterial } from '../../services/deliveryPinService';
+import { dispatchShipmentToNeoMandados } from '../../services/neoMandadosDispatchService';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const WEBHOOK_SECRET = process.env.MP_WEBHOOK_SECRET || '';
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
-const verifyMercadoPagoSignature = (req: Request, dataId: string): boolean => {
+export const verifyMercadoPagoSignature = (req: Request, dataId: string): boolean => {
   if (!WEBHOOK_SECRET) {
     return process.env.NODE_ENV !== 'production';
   }
@@ -70,7 +71,6 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       return;
     }
 
-    // Idempotencia rápida por índice único mercadoPagoId
     const alreadyProcessed = await prisma.transaction.findUnique({
       where: { mercadoPagoId: dataId },
       select: { id: true, state: true },
@@ -131,28 +131,14 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
         id: true,
         state: true,
         amount: true,
+        deliveryPinHash: true,
+        product: { select: { type: true } },
         buyer: { select: { email: true } },
         seller: { select: { email: true } },
         shipment: {
           select: {
             id: true,
             trackingNumber: true,
-            originAddress: {
-              select: {
-                street: true,
-                number: true,
-                latitude: true,
-                longitude: true,
-              },
-            },
-            destinationAddress: {
-              select: {
-                street: true,
-                number: true,
-                latitude: true,
-                longitude: true,
-              },
-            },
           },
         },
       },
@@ -168,6 +154,11 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       return;
     }
 
+    const pinMaterial =
+      existingTx.product?.type === 'PRODUCTO' && !existingTx.deliveryPinHash
+        ? generateDeliveryPinMaterial(existingTx.id)
+        : null;
+
     try {
       await prisma.transaction.update({
         where: { id: existingTx.id },
@@ -175,6 +166,12 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
           state: 'PAID_HELD',
           mercadoPagoId: dataId,
           reservedUntil: null,
+          ...(pinMaterial
+            ? {
+                deliveryPinHash: pinMaterial.deliveryPinHash,
+                deliveryPinEncrypted: pinMaterial.deliveryPinEncrypted,
+              }
+            : {}),
           history: {
             create: {
               oldState: existingTx.state,
@@ -192,37 +189,10 @@ export const handleMercadoPagoWebhook = async (req: Request, res: Response): Pro
       throw updateErr;
     }
 
-    if (
-      existingTx.shipment &&
-      !existingTx.shipment.trackingNumber &&
-      existingTx.shipment.originAddress.latitude &&
-      existingTx.shipment.destinationAddress.latitude
-    ) {
-      void createOrder({
-        pickup: {
-          lat: existingTx.shipment.originAddress.latitude,
-          lng: existingTx.shipment.originAddress.longitude!,
-          address: `${existingTx.shipment.originAddress.street} ${existingTx.shipment.originAddress.number ?? ''}`.trim(),
-        },
-        dropoff: {
-          lat: existingTx.shipment.destinationAddress.latitude,
-          lng: existingTx.shipment.destinationAddress.longitude!,
-          address: `${existingTx.shipment.destinationAddress.street} ${existingTx.shipment.destinationAddress.number ?? ''}`.trim(),
-        },
-        reference: existingTx.id,
-      })
-        .then(async (neoRes) => {
-          if (neoRes.success && neoRes.trackingNumber) {
-            await prisma.shipment.update({
-              where: { id: existingTx.shipment!.id },
-              data: {
-                status: 'READY_FOR_PICKUP',
-                trackingNumber: neoRes.trackingNumber,
-              },
-            });
-          }
-        })
-        .catch((err) => console.error('⚠️ Error silencioso Neo Mandados en webhook MP:', err));
+    if (existingTx.shipment && !existingTx.shipment.trackingNumber) {
+      void dispatchShipmentToNeoMandados(existingTx.id).catch((err) =>
+        console.error('⚠️ Error desacoplado Neo Mandados en webhook MP:', err)
+      );
     }
 
     if (resend) {

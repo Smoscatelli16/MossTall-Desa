@@ -4,6 +4,12 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 import prisma from './lib/prisma';
 import { ensureMasterCategories } from './services/categorySeedService';
+import {
+  globalErrorHandler,
+  logError,
+  logInfo,
+  registerProcessErrorHandlers,
+} from './utils/logger';
 
 // --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057, #058 y #065) ---
 import { startEscrowDaemon } from './services/escrowDaemon';
@@ -33,6 +39,8 @@ import mpRoutes from './routes/mpRoutes';
 import legalRoutes from './routes/legalRoutes';
 
 dotenv.config();
+registerProcessErrorHandlers();
+
 const app: Express = express();
 const PORT = process.env.PORT || 3001;
 
@@ -55,6 +63,35 @@ app.use(
 app.use('/api/transactions/webhook', express.raw({ type: 'application/json' }));
 app.use('/api/webhooks/mercadopago', express.raw({ type: 'application/json' }));
 app.use(express.json({ limit: '2mb' }));
+
+// --- HEALTHCHECK ACTIVO PARA RAILWAY / MONITOREO EXTERNO (TASK 66.4) ---
+app.get('/health', async (_req: Request, res: Response) => {
+  const startedAt = Date.now();
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    const dbLatencyMs = Date.now() - startedAt;
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      status: 'ok',
+      service: 'mosstall-backend',
+      db: 'connected',
+      dbLatencyMs,
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  } catch (error) {
+    const dbLatencyMs = Date.now() - startedAt;
+    logError('healthcheck_db_failed', error, { dbLatencyMs });
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(503).json({
+      status: 'degraded',
+      service: 'mosstall-backend',
+      db: 'unreachable',
+      dbLatencyMs,
+      timestamp: new Date().toISOString(),
+    });
+  }
+});
 
 // --- TELEMETRÍA DE ENTORNO Y HARDWARE (NON-BLOCKING - BRIEF #056) ---
 app.use(telemetryMiddleware);
@@ -79,11 +116,14 @@ app.get('/', (_req: Request, res: Response) => {
   res.send('✅ Servidor Mission Vende funcionando.');
 });
 
+// --- MANEJADOR GLOBAL DE ERRORES NO CONTROLADOS ---
+app.use(globalErrorHandler);
+
 // --- INICIAR SERVIDOR ---
 const startServer = async () => {
   try {
     await prisma.$connect();
-    console.log('🗄️  [Prisma]: Conectado a PostgreSQL.');
+    logInfo('prisma_connected');
 
     await ensureMasterCategories(prisma);
 
@@ -96,10 +136,10 @@ const startServer = async () => {
     startPendingOrderExpiryDaemon();
 
     app.listen(PORT, () => {
-      console.log(`🚀 [Servidor]: Corriendo en http://localhost:${PORT}`);
+      logInfo('server_started', { port: PORT });
     });
   } catch (error) {
-    console.error('❌ [Error]: No se pudo iniciar el servidor.', error);
+    logError('server_startup_failed', error);
     process.exit(1);
   }
 };

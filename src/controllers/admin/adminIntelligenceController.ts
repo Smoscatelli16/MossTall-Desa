@@ -4,6 +4,29 @@ import { AnalyticsWindow, IvitCategory } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 
+interface IntelligenceCacheEntry {
+  payload: Record<string, unknown>;
+  cachedAt: number;
+  expiresAt: number;
+}
+
+const DEFAULT_CACHE_TTL_MS = 20 * 60 * 1000; // 20 minutos
+const parsedTtl = Number(process.env.INTELLIGENCE_CACHE_TTL_MS);
+const CACHE_TTL_MS =
+  Number.isFinite(parsedTtl) && parsedTtl >= 60_000 ? parsedTtl : DEFAULT_CACHE_TTL_MS;
+const MIN_FORCE_REFRESH_COOLDOWN_MS = 60 * 1000; // Mínimo 60s entre recálculos forzados
+const MAX_CACHE_ENTRIES = 30;
+
+const intelligenceCache = new Map<string, IntelligenceCacheEntry>();
+
+const setBoundedCache = (key: string, entry: IntelligenceCacheEntry): void => {
+  if (intelligenceCache.size >= MAX_CACHE_ENTRIES && !intelligenceCache.has(key)) {
+    const oldestKey = intelligenceCache.keys().next().value;
+    if (oldestKey) intelligenceCache.delete(oldestKey);
+  }
+  intelligenceCache.set(key, entry);
+};
+
 export const getIntelligenceDashboard = async (
   req: AuthRequest,
   res: Response
@@ -11,7 +34,8 @@ export const getIntelligenceDashboard = async (
   try {
     const windowQuery = String(req.query.windowType || 'DAILY').toUpperCase();
     const categoryQuery = String(req.query.category || 'ALL').toUpperCase();
-    const zoneQuery = String(req.query.zone || '').trim();
+    const zoneQuery = String(req.query.zone || '').trim().slice(0, 80);
+    const wantsForceRefresh = String(req.query.forceRefresh || '') === '1';
 
     const windowType =
       windowQuery === 'WEEKLY' ? AnalyticsWindow.WEEKLY : AnalyticsWindow.DAILY;
@@ -20,6 +44,28 @@ export const getIntelligenceDashboard = async (
     const categoryFilter = validCategories.includes(categoryQuery as IvitCategory)
       ? (categoryQuery as IvitCategory)
       : undefined;
+
+    const cacheKey = `${windowType}:${categoryFilter || 'ALL'}:${zoneQuery.toLowerCase()}`;
+    const now = Date.now();
+    const cached = intelligenceCache.get(cacheKey);
+
+    const canServeFromCache =
+      cached &&
+      cached.expiresAt > now &&
+      (!wantsForceRefresh || now - cached.cachedAt < MIN_FORCE_REFRESH_COOLDOWN_MS);
+
+    if (canServeFromCache && cached) {
+      res.setHeader('X-Intelligence-Cache', 'HIT');
+      res.json({
+        ...cached.payload,
+        cache: {
+          hit: true,
+          cachedAt: new Date(cached.cachedAt).toISOString(),
+          expiresAt: new Date(cached.expiresAt).toISOString(),
+        },
+      });
+      return;
+    }
 
     const [
       ivitSnapshots,
@@ -37,6 +83,20 @@ export const getIntelligenceDashboard = async (
         },
         orderBy: [{ windowStart: 'desc' }, { ivitScore: 'desc' }],
         take: 40,
+        select: {
+          id: true,
+          zone: true,
+          category: true,
+          windowType: true,
+          windowStart: true,
+          windowEnd: true,
+          signalCount: true,
+          baselineAvg: true,
+          relativeVolume: true,
+          baselineVariation: true,
+          ivitScore: true,
+          level: true,
+        },
       }),
       prisma.needListing.findMany({
         where: {
@@ -68,6 +128,20 @@ export const getIntelligenceDashboard = async (
       prisma.stateLiquiditySnapshot.findMany({
         orderBy: [{ windowStart: 'desc' }, { variationVsBaseline: 'desc' }],
         take: 25,
+        select: {
+          id: true,
+          municipality: true,
+          windowLabel: true,
+          cycleType: true,
+          isStatePaydayWindow: true,
+          windowStart: true,
+          windowEnd: true,
+          orderCount: true,
+          totalVolume: true,
+          avgTicket: true,
+          relativeVolume: true,
+          variationVsBaseline: true,
+        },
       }),
       prisma.socialEdge.findMany({
         orderBy: [{ weight: 'desc' }, { lastInteractionAt: 'desc' }],
@@ -130,7 +204,7 @@ export const getIntelligenceDashboard = async (
       avgTicket: Number(item.avgTicket),
     }));
 
-    res.json({
+    const payload = {
       posthogDashboardUrl: process.env.POSTHOG_DASHBOARD_URL || 'https://us.posthog.com',
       ivit: {
         windowType,
@@ -147,6 +221,23 @@ export const getIntelligenceDashboard = async (
         topEdges: anonymizedEdges,
       },
       spatialAddresses: addressDistribution,
+    };
+
+    const expiresAt = now + CACHE_TTL_MS;
+    setBoundedCache(cacheKey, {
+      payload,
+      cachedAt: now,
+      expiresAt,
+    });
+
+    res.setHeader('X-Intelligence-Cache', 'MISS');
+    res.json({
+      ...payload,
+      cache: {
+        hit: false,
+        cachedAt: new Date(now).toISOString(),
+        expiresAt: new Date(expiresAt).toISOString(),
+      },
     });
   } catch (error) {
     console.error('❌ [AdminIntelligenceController]: Error en getIntelligenceDashboard:', error);

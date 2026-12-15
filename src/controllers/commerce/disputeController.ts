@@ -6,10 +6,14 @@ import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { bindService } from '../../services/bindService';
 import { validateStateTransition } from '../../utils/transactionState';
+import { extractRequestIp, recordAdminAuditLog } from '../../services/adminAuditService';
+import { restoreProductStock } from '../../services/stockService';
+import { inferOrderQuantityFromAmounts } from '../../utils/orderQuantity';
+import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
-const mpClient = new MercadoPagoConfig({ accessToken: MP_ACCESS_TOKEN });
-const refundClient = new PaymentRefund(mpClient);
+const platformMpClient = new MercadoPagoConfig({ accessToken: MP_ACCESS_TOKEN });
+const platformRefundClient = new PaymentRefund(platformMpClient);
 
 export const disputeTransaction = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
@@ -47,18 +51,39 @@ export const disputeTransaction = async (req: AuthRequest, res: Response) => {
 
 export const resolveDispute = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
-  const { resolution } = req.body;
+  const { resolution, note } = req.body as {
+    resolution?: 'REFUNDED' | 'FUNDS_RELEASED';
+    note?: string;
+  };
   const adminId = req.userId;
 
   try {
+    if (!adminId) return res.status(401).json({ error: 'No autorizado.' });
+
     if (resolution !== 'REFUNDED' && resolution !== 'FUNDS_RELEASED') {
       return res.status(400).json({ error: 'Resolución inválida.' });
     }
 
     const transaction = await prisma.transaction.findUnique({
       where: { id },
-      include: {
-        product: { select: { store: { select: { cvu: true, cbu: true } } } },
+      select: {
+        id: true,
+        state: true,
+        buyerId: true,
+        paymentGateway: true,
+        mercadoPagoId: true,
+        grossAmount: true,
+        targetNetAmount: true,
+        sellerPayout: true,
+        isReverseMarket: true,
+        productId: true,
+        product: {
+          select: {
+            type: true,
+            price: true,
+            store: { select: { id: true, cvu: true, cbu: true } },
+          },
+        },
       },
     });
 
@@ -77,20 +102,22 @@ export const resolveDispute = async (req: AuthRequest, res: Response) => {
           .json({ error: 'La tienda del vendedor no tiene CVU/CBU configurado.' });
       }
 
-      const payoutAmount = new Prisma.Decimal(transaction.sellerPayout).toNumber();
-      const transferResult = await bindService.transferToCVU(
-        targetCvuCbu,
-        payoutAmount,
-        'RESOLUCION_DISPUTA',
-        transaction.id
-      );
-      if (!transferResult.success) {
-        return res
-          .status(502)
-          .json({ error: 'Fallo BIND al vendedor.', details: transferResult.error });
+      if (process.env.BIND_API_URL) {
+        const payoutAmount = new Prisma.Decimal(transaction.sellerPayout).toNumber();
+        const transferResult = await bindService.transferToCVU(
+          targetCvuCbu,
+          payoutAmount,
+          'RESOLUCION_DISPUTA',
+          transaction.id
+        );
+        if (!transferResult.success) {
+          console.error(`❌ [DisputeController]: Fallo BIND tx ${transaction.id}:`, transferResult.error);
+          return res.status(502).json({ error: 'Error al transferir fondos al vendedor.' });
+        }
+        forensicLogId = 'BIND_RELEASE';
+      } else {
+        forensicLogId = 'MANUAL_RELEASE';
       }
-
-      forensicLogId = 'BIND_RELEASE';
     }
 
     if (resolution === 'REFUNDED') {
@@ -101,18 +128,27 @@ export const resolveDispute = async (req: AuthRequest, res: Response) => {
           return res.status(400).json({ error: 'Sin ID de Mercado Pago para reembolsar.' });
         }
         try {
-          const idempotencyKey = `refund_dispute_${transaction.id}_${Date.now()}`;
-          const refundResult = await refundClient.create({
+          let activeRefundClient = platformRefundClient;
+          if (transaction.product?.store?.id) {
+            const storeToken = await ensureValidStoreMpAccessToken(transaction.product.store.id);
+            if (storeToken) {
+              activeRefundClient = new PaymentRefund(
+                new MercadoPagoConfig({ accessToken: storeToken.accessToken })
+              );
+            }
+          }
+
+          const idempotencyKey = `refund_dispute_${transaction.id}`;
+          const refundResult = await activeRefundClient.create({
             payment_id: transaction.mercadoPagoId,
             requestOptions: { idempotencyKey },
           });
           forensicLogId = `MP_REFUND_${refundResult.id}`;
         } catch (mpError: any) {
-          return res
-            .status(502)
-            .json({ error: 'Fallo al reembolsar vía MP.', details: mpError.message });
+          console.error(`❌ [DisputeController]: Fallo MP refund tx ${transaction.id}:`, mpError?.message);
+          return res.status(502).json({ error: 'Fallo al reembolsar vía Mercado Pago.' });
         }
-      } else if (transaction.paymentGateway === 'BIND') {
+      } else if (transaction.paymentGateway === 'BIND' && process.env.BIND_API_URL) {
         const buyerStore = await prisma.store.findFirst({
           where: { ownerId: transaction.buyerId },
           select: { cvu: true, cbu: true },
@@ -133,26 +169,67 @@ export const resolveDispute = async (req: AuthRequest, res: Response) => {
           transaction.id
         );
         if (!transferResult.success) {
-          return res
-            .status(502)
-            .json({ error: 'Fallo BIND de devolución.', details: transferResult.error });
+          console.error(`❌ [DisputeController]: Fallo BIND devolución tx ${transaction.id}:`, transferResult.error);
+          return res.status(502).json({ error: 'Error al procesar devolución bancaria.' });
         }
 
         forensicLogId = 'BIND_REFUND';
+      } else {
+        forensicLogId = 'MANUAL_REFUND';
       }
     }
 
+    const cleanNote = typeof note === 'string' && note.trim() ? note.trim().slice(0, 500) : null;
     const actorIdLog = `ADMIN_${adminId}_${forensicLogId}`;
+    const clientIp = extractRequestIp(req);
 
-    const resolvedTx = await prisma.transaction.update({
-      where: { id },
-      data: {
-        state: resolution,
-        updatedAt: new Date(),
-        history: {
-          create: { oldState: transaction.state, newState: resolution, actorId: actorIdLog },
+    const restoredQty =
+      resolution === 'REFUNDED' && transaction.product
+        ? inferOrderQuantityFromAmounts(transaction.targetNetAmount, transaction.product.price)
+        : 0;
+
+    const resolvedTx = await prisma.$transaction(async (tx) => {
+      const updated = await tx.transaction.update({
+        where: { id },
+        data: {
+          state: resolution,
+          updatedAt: new Date(),
+          history: {
+            create: {
+              oldState: transaction.state,
+              newState: resolution,
+              actorId: actorIdLog,
+              ipAddress: clientIp,
+            },
+          },
         },
-      },
+      });
+
+      if (
+        resolution === 'REFUNDED' &&
+        transaction.productId &&
+        transaction.product?.type === 'PRODUCTO' &&
+        !transaction.isReverseMarket &&
+        restoredQty > 0
+      ) {
+        await restoreProductStock(transaction.productId, restoredQty, tx);
+      }
+
+      await recordAdminAuditLog(
+        {
+          adminId,
+          action: 'DISPUTE_RESOLVE',
+          entityType: 'DISPUTE',
+          entityId: transaction.id,
+          oldState: transaction.state,
+          newState: resolution,
+          note: cleanNote || `Resolución de disputa (${forensicLogId})`,
+          ipAddress: clientIp,
+        },
+        tx
+      );
+
+      return updated;
     });
 
     return res.json({ message: 'Disputa resuelta.', transaction: resolvedTx });
