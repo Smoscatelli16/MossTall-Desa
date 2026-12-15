@@ -5,14 +5,18 @@ import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { bindService } from '../../services/bindService';
 import { round2 } from '../../utils/checkoutCalculator';
-import { inferOrderQuantityFromAmounts, parseOrderQuantity } from '../../utils/orderQuantity';
-import { validateProductDeliveryMode } from '../../utils/shippingCalculator';
+import { inferOrderQuantityFromAmounts } from '../../utils/orderQuantity';
 import {
   reserveOrderItemsStockAtomic,
   restoreOrderItemsStock,
   restoreProductStock,
   StockLineItem,
 } from '../../services/stockService';
+import {
+  buildOrderDisplayTitle,
+  evaluateCartItemsForCheckout,
+  RawCheckoutLine,
+} from '../../services/cartEvaluationService';
 import { buildTransactionFinancialData, validateStateTransition } from '../../utils/transactionState';
 import { generateDeliveryPinMaterial, revealBuyerDeliveryPin } from '../../services/deliveryPinService';
 import { executePinValidatedDelivery } from '../../services/deliveryConfirmationService';
@@ -23,13 +27,6 @@ import {
 } from '../../services/escrowPaymentHelper';
 
 const PENDING_PRODUCT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_CART_LINE_ITEMS = 25;
-
-interface RawCartLineInput {
-  productId?: unknown;
-  variantId?: unknown;
-  quantity?: unknown;
-}
 
 // 1. INIT TRANSACCIÓN (SIMPLE, CON VARIANTE O CARRITO MULTI-PRODUCTO POR TIENDA)
 export const createTransaction = async (req: AuthRequest, res: Response) => {
@@ -100,279 +97,72 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
       productTitle = existingTx.product?.title || 'Acuerdo Privado de Mercado Inverso';
       buyerTotalAmount = amounts.buyerTotal;
     } else if ((Array.isArray(items) && items.length > 0) || productId) {
-      const rawLines: RawCartLineInput[] =
+      const rawLines: RawCheckoutLine[] =
         Array.isArray(items) && items.length > 0
           ? items
           : [{ productId, variantId: variantId || null, quantity }];
 
-      if (rawLines.length > MAX_CART_LINE_ITEMS) {
-        return res.status(400).json({
-          error: `El carrito admite hasta ${MAX_CART_LINE_ITEMS} artículos distintos por orden.`,
-        });
-      }
-
-      // Consolidar líneas repetidas (mismo productId + variantId)
-      const mergedLineMap = new Map<
-        string,
-        { productId: string; variantId: string | null; rawQty: number }
-      >();
-
-      for (const line of rawLines) {
-        const pid = typeof line?.productId === 'string' ? line.productId.trim() : '';
-        if (!pid) {
-          return res.status(400).json({ error: 'Todos los ítems del carrito deben tener un producto válido.' });
-        }
-        const vid =
-          typeof line?.variantId === 'string' && line.variantId.trim()
-            ? line.variantId.trim()
-            : null;
-        const parsedQty = Number(line?.quantity ?? 1);
-        if (!Number.isInteger(parsedQty) || parsedQty < 1) {
-          return res.status(400).json({ error: 'La cantidad de cada ítem debe ser un entero positivo.' });
-        }
-
-        const key = `${pid}::${vid || ''}`;
-        const existing = mergedLineMap.get(key);
-        if (existing) {
-          existing.rawQty += parsedQty;
-        } else {
-          mergedLineMap.set(key, { productId: pid, variantId: vid, rawQty: parsedQty });
-        }
-      }
-
-      const consolidatedLines = Array.from(mergedLineMap.values());
-      const uniqueProductIds = Array.from(new Set(consolidatedLines.map((l) => l.productId)));
-
-      // Consulta única por lote (sin N+1)
-      const fetchedProducts = await prisma.product.findMany({
-        where: { id: { in: uniqueProductIds } },
-        select: {
-          id: true,
-          title: true,
-          price: true,
-          currency: true,
-          type: true,
-          stock: true,
-          status: true,
-          deliveryMode: true,
-          store: {
-            select: {
-              id: true,
-              name: true,
-              ownerId: true,
-              isMerchantVerified: true,
-            },
-          },
-          variants: {
-            where: { isActive: true },
-            select: {
-              id: true,
-              label: true,
-              price: true,
-              stock: true,
-              isActive: true,
-            },
-          },
-        },
+      const evaluation = await evaluateCartItemsForCheckout({
+        rawLines,
+        buyerId,
+        deliveryType: String(deliveryType || 'PICKUP'),
+        requirePurchaseChecks: true,
+        allowSingleServiceBypass: true,
       });
 
-      const productById = new Map(fetchedProducts.map((p) => [p.id, p]));
-
-      if (productById.size !== uniqueProductIds.length) {
-        return res.status(404).json({ error: 'Uno o más productos del carrito no existen.' });
-      }
-
-      // Flujo especial para contratación de servicio único
-      if (consolidatedLines.length === 1) {
-        const onlyProduct = productById.get(consolidatedLines[0].productId)!;
-        if (onlyProduct.type === 'SERVICIO') {
-          if (!onlyProduct.store.isMerchantVerified) {
-            return res.status(403).json({ error: 'La tienda aún no está verificada.' });
-          }
-          if (onlyProduct.store.ownerId === buyerId) {
-            return res.status(400).json({ error: 'No puedes contratar tu propio servicio.' });
-          }
-
-          const { prismaData } = buildTransactionFinancialData({
-            productPrice: round2(Math.max(0, onlyProduct.price)),
-            shippingCost: 0,
-            applyGatewaySurcharge: paymentGateway === 'MERCADO_PAGO',
-          });
-
-          activeTransaction = await prisma.transaction.create({
-            data: {
-              buyerId,
-              sellerId: onlyProduct.store.ownerId,
-              storeId: onlyProduct.store.id,
-              productId: onlyProduct.id,
-              paymentGateway,
-              ...prismaData,
-              state: 'PENDING',
-              reservedUntil: null,
-              history: { create: { newState: 'PENDING', actorId: buyerId } },
-            },
-          });
-
-          return res.status(201).json({
-            transaction: activeTransaction,
-            quantity: 1,
-            message: 'Servicio contratado. Coordina con el profesional.',
-            paymentUrl: null,
-          });
-        }
-      }
-
-      // Validación estricta de tienda única, moneda, variantes, stock y entrega
-      const storeIds = new Set<string>();
-      let targetStoreOwnerId = '';
-      let targetStoreId = '';
-      let targetStoreName = '';
-      let hasPhysicalItem = false;
-
-      const resolvedOrderItems: Array<{
-        productId: string;
-        variantId: string | null;
-        titleSnapshot: string;
-        variantLabelSnapshot: string | null;
-        unitPrice: number;
-        quantity: number;
-        lineTotal: number;
-        type: string;
-      }> = [];
-
-      for (const line of consolidatedLines) {
-        const product = productById.get(line.productId)!;
-
-        if (!product.store.isMerchantVerified) {
-          return res.status(403).json({
-            error: `La tienda "${product.store.name}" aún no completó su verificación comercial.`,
-          });
-        }
-
-        storeIds.add(product.store.id);
-        if (storeIds.size > 1) {
-          return res.status(400).json({
-            code: 'MULTI_STORE_CART_NOT_ALLOWED',
-            error:
-              'Todos los productos del carrito deben pertenecer a la misma tienda para operar en un único pago Split y un solo envío.',
-          });
-        }
-
-        targetStoreId = product.store.id;
-        targetStoreOwnerId = product.store.ownerId;
-        targetStoreName = product.store.name;
-
-        if (product.store.ownerId === buyerId) {
-          return res.status(400).json({ error: 'No puedes comprar tus propios productos.' });
-        }
-
-        if (product.type === 'SERVICIO') {
-          return res.status(400).json({
-            error: 'Los servicios no pueden mezclarse dentro de un carrito multi-producto.',
-          });
-        }
-
-        if (product.currency !== 'ARS') {
-          return res.status(400).json({
-            error: `La publicación "${product.title}" está en ${product.currency} y se coordina por fuera del checkout en pesos.`,
-          });
-        }
-
-        if (product.status !== 'DISPONIBLE') {
-          return res.status(400).json({ error: `"${product.title}" ya no está disponible.` });
-        }
-
-        if (product.type === 'PRODUCTO') {
-          hasPhysicalItem = true;
-          const deliveryError = validateProductDeliveryMode(
-            product.type,
-            product.deliveryMode,
-            deliveryType
-          );
-          if (deliveryError) {
-            return res.status(400).json({ error: `${product.title}: ${deliveryError}` });
-          }
-        }
-
-        const hasActiveVariants = product.variants.length > 0;
-        let selectedVariant: (typeof product.variants)[number] | null = null;
-
-        if (hasActiveVariants) {
-          if (!line.variantId) {
-            return res.status(400).json({
-              code: 'VARIANT_REQUIRED',
-              error: `Seleccioná una variante disponible para "${product.title}".`,
-            });
-          }
-          selectedVariant = product.variants.find((v) => v.id === line.variantId) || null;
-          if (!selectedVariant) {
-            return res.status(400).json({
-              code: 'INVALID_VARIANT',
-              error: `La variante elegida no pertenece a "${product.title}" o ya no está activa.`,
-            });
-          }
-        } else if (line.variantId) {
-          return res.status(400).json({
-            code: 'INVALID_VARIANT',
-            error: `"${product.title}" no utiliza variantes.`,
-          });
-        }
-
-        const availableStock = selectedVariant ? selectedVariant.stock : product.stock;
-        const qtyCheck = parseOrderQuantity(line.rawQty, product.type, availableStock);
-        if (qtyCheck.error) {
-          return res.status(400).json({ error: `${product.title}: ${qtyCheck.error}` });
-        }
-
-        const unitPrice = round2(
-          selectedVariant && typeof selectedVariant.price === 'number' && selectedVariant.price > 0
-            ? selectedVariant.price
-            : product.price
-        );
-
-        if (unitPrice <= 0) {
-          return res.status(400).json({ error: `Precio inválido para "${product.title}".` });
-        }
-
-        const lineTotal = round2(unitPrice * qtyCheck.quantity);
-        resolvedOrderItems.push({
-          productId: product.id,
-          variantId: selectedVariant ? selectedVariant.id : null,
-          titleSnapshot: product.title,
-          variantLabelSnapshot: selectedVariant ? selectedVariant.label : null,
-          unitPrice,
-          quantity: qtyCheck.quantity,
-          lineTotal,
-          type: product.type,
+      if (!evaluation.ok) {
+        return res.status(evaluation.status).json({
+          ...(evaluation.code ? { code: evaluation.code } : {}),
+          error: evaluation.error,
         });
       }
 
-      const subtotal = round2(resolvedOrderItems.reduce((sum, item) => sum + item.lineTotal, 0));
-      totalUnits = resolvedOrderItems.reduce((sum, item) => sum + item.quantity, 0);
+      if (evaluation.isSingleService) {
+        const onlyService = evaluation.items[0];
+        const { prismaData } = buildTransactionFinancialData({
+          productPrice: onlyService.unitPrice,
+          shippingCost: 0,
+          applyGatewaySurcharge: paymentGateway === 'MERCADO_PAGO',
+        });
+
+        activeTransaction = await prisma.transaction.create({
+          data: {
+            buyerId,
+            sellerId: evaluation.store.ownerId,
+            storeId: evaluation.store.id,
+            productId: onlyService.productId,
+            paymentGateway,
+            ...prismaData,
+            state: 'PENDING',
+            reservedUntil: null,
+            history: { create: { newState: 'PENDING', actorId: buyerId } },
+          },
+        });
+
+        return res.status(201).json({
+          transaction: activeTransaction,
+          quantity: 1,
+          message: 'Servicio contratado. Coordina con el profesional.',
+          paymentUrl: null,
+        });
+      }
+
+      totalUnits = evaluation.totalUnits;
       const validShipping =
-        hasPhysicalItem && deliveryType === 'SHIPPING'
+        evaluation.hasPhysicalItem && deliveryType === 'SHIPPING'
           ? round2(Math.max(0, Number(shippingCost) || 0))
           : 0;
 
       const { amounts, prismaData } = buildTransactionFinancialData({
-        productPrice: subtotal,
+        productPrice: evaluation.subtotal,
         shippingCost: validShipping,
         applyGatewaySurcharge: paymentGateway === 'MERCADO_PAGO',
       });
 
       buyerTotalAmount = amounts.buyerTotal;
-      if (resolvedOrderItems.length === 1) {
-        const only = resolvedOrderItems[0];
-        const variantSuffix = only.variantLabelSnapshot ? ` (${only.variantLabelSnapshot})` : '';
-        productTitle =
-          only.quantity > 1
-            ? `${only.quantity}x ${only.titleSnapshot}${variantSuffix}`
-            : `${only.titleSnapshot}${variantSuffix}`;
-      } else {
-        productTitle = `Pedido ${targetStoreName} (${resolvedOrderItems.length} artículos)`;
-      }
+      productTitle = buildOrderDisplayTitle(evaluation.store.name, evaluation.items);
 
-      const stockToReserve: StockLineItem[] = resolvedOrderItems
+      const stockToReserve: StockLineItem[] = evaluation.items
         .filter((i) => i.type === 'PRODUCTO')
         .map((i) => ({
           productId: i.productId,
@@ -380,7 +170,7 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
           quantity: i.quantity,
         }));
 
-      const reservedUntil = hasPhysicalItem
+      const reservedUntil = evaluation.hasPhysicalItem
         ? new Date(Date.now() + PENDING_PRODUCT_RESERVATION_TTL_MS)
         : null;
 
@@ -392,15 +182,15 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
         return tx.transaction.create({
           data: {
             buyerId,
-            sellerId: targetStoreOwnerId,
-            storeId: targetStoreId,
-            productId: resolvedOrderItems[0].productId,
+            sellerId: evaluation.store.ownerId,
+            storeId: evaluation.store.id,
+            productId: evaluation.items[0].productId,
             paymentGateway,
             ...prismaData,
             state: 'PENDING',
             reservedUntil,
             items: {
-              create: resolvedOrderItems.map((i) => ({
+              create: evaluation.items.map((i) => ({
                 productId: i.productId,
                 variantId: i.variantId,
                 titleSnapshot: i.titleSnapshot,
@@ -754,7 +544,11 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
 
       if (itemsToRestore.length > 0) {
         await restoreOrderItemsStock(itemsToRestore, tx);
-      } else if (transaction.productId && transaction.product?.type === 'PRODUCTO' && legacyRestoredQty > 0) {
+      } else if (
+        transaction.productId &&
+        transaction.product?.type === 'PRODUCTO' &&
+        legacyRestoredQty > 0
+      ) {
         await restoreProductStock(transaction.productId, legacyRestoredQty, tx);
       }
 

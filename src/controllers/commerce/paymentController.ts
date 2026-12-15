@@ -5,17 +5,21 @@ import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { calculateCheckoutAmounts, round2 } from '../../utils/checkoutCalculator';
-import { MAX_QUANTITY_PER_ORDER, parseOrderQuantity } from '../../utils/orderQuantity';
+import { MAX_QUANTITY_PER_ORDER } from '../../utils/orderQuantity';
 import {
   calculateRoadAwareShipping,
   validateNeoMandadosCoverage,
-  validateProductDeliveryMode,
 } from '../../utils/shippingCalculator';
 import {
   reserveOrderItemsStockAtomic,
   restoreOrderItemsStock,
   StockLineItem,
 } from '../../services/stockService';
+import {
+  buildOrderDisplayTitle,
+  evaluateCartItemsForCheckout,
+  RawCheckoutLine,
+} from '../../services/cartEvaluationService';
 import { buildTransactionFinancialData } from '../../utils/transactionState';
 import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
 import { generateDeliveryPinMaterial } from '../../services/deliveryPinService';
@@ -23,252 +27,6 @@ import { dispatchShipmentToNeoMandados } from '../../services/neoMandadosDispatc
 import { notifyUser } from '../../services/notificationService';
 
 const BRICK_RESERVATION_TTL_MS = 30 * 60 * 1000;
-const MAX_CART_ITEMS = 25;
-
-interface RawCheckoutLine {
-  productId?: unknown;
-  variantId?: unknown;
-  quantity?: unknown;
-}
-
-interface ResolvedCartEvaluation {
-  ok: true;
-  store: {
-    id: string;
-    name: string;
-    ownerId: string;
-    mpCollectorId: string | null;
-    mpAccessToken: string | null;
-    address: { id: string; latitude: number | null; longitude: number | null } | null;
-  };
-  items: Array<{
-    productId: string;
-    variantId: string | null;
-    titleSnapshot: string;
-    variantLabelSnapshot: string | null;
-    unitPrice: number;
-    quantity: number;
-    lineTotal: number;
-    type: string;
-    availableStock: number;
-  }>;
-  subtotal: number;
-  totalUnits: number;
-  hasPhysicalItem: boolean;
-  allowsPickupFallback: boolean;
-}
-
-const evaluateCartItemsForCheckout = async (params: {
-  rawLines: RawCheckoutLine[];
-  buyerId?: string;
-  deliveryType?: 'DELIVERY' | 'PICKUP';
-  requirePurchaseChecks: boolean;
-}): Promise<ResolvedCartEvaluation | { ok: false; status: number; error: string; code?: string }> => {
-  const { rawLines, buyerId, deliveryType, requirePurchaseChecks } = params;
-
-  if (rawLines.length === 0) {
-    return { ok: false, status: 400, error: 'Se requiere al menos un producto para cotizar o pagar.' };
-  }
-  if (rawLines.length > MAX_CART_ITEMS) {
-    return {
-      ok: false,
-      status: 400,
-      error: `El carrito admite hasta ${MAX_CART_ITEMS} artículos distintos por orden.`,
-    };
-  }
-
-  const mergedMap = new Map<string, { productId: string; variantId: string | null; rawQty: number }>();
-  for (const line of rawLines) {
-    const pid = typeof line?.productId === 'string' ? line.productId.trim() : '';
-    if (!pid) {
-      return { ok: false, status: 400, error: 'Todos los ítems deben tener un productId válido.' };
-    }
-    const vid =
-      typeof line?.variantId === 'string' && line.variantId.trim() ? line.variantId.trim() : null;
-    const qty = Number(line?.quantity ?? 1);
-    if (!Number.isInteger(qty) || qty < 1) {
-      return { ok: false, status: 400, error: 'La cantidad debe ser un número entero positivo.' };
-    }
-
-    const key = `${pid}::${vid || ''}`;
-    const prev = mergedMap.get(key);
-    if (prev) {
-      prev.rawQty += qty;
-    } else {
-      mergedMap.set(key, { productId: pid, variantId: vid, rawQty: qty });
-    }
-  }
-
-  const lines = Array.from(mergedMap.values());
-  const uniqueProductIds = Array.from(new Set(lines.map((l) => l.productId)));
-
-  const products = await prisma.product.findMany({
-    where: { id: { in: uniqueProductIds } },
-    select: {
-      id: true,
-      title: true,
-      price: true,
-      currency: true,
-      stock: true,
-      status: true,
-      type: true,
-      deliveryMode: true,
-      store: {
-        select: {
-          id: true,
-          name: true,
-          ownerId: true,
-          isMerchantVerified: true,
-          mpCollectorId: true,
-          mpAccessToken: true,
-          address: { select: { id: true, latitude: true, longitude: true } },
-        },
-      },
-      variants: {
-        where: { isActive: true },
-        select: { id: true, label: true, price: true, stock: true, isActive: true },
-      },
-    },
-  });
-
-  const byId = new Map(products.map((p) => [p.id, p]));
-  if (byId.size !== uniqueProductIds.length) {
-    return { ok: false, status: 404, error: 'Uno o más productos no fueron encontrados.' };
-  }
-
-  let storeRef: ResolvedCartEvaluation['store'] | null = null;
-  let hasPhysicalItem = false;
-  let allowsPickupFallback = true;
-  const resolvedItems: ResolvedCartEvaluation['items'] = [];
-
-  for (const line of lines) {
-    const product = byId.get(line.productId)!;
-
-    if (!product.store.isMerchantVerified) {
-      return {
-        ok: false,
-        status: 403,
-        error: `La tienda "${product.store.name}" aún no completó su verificación comercial.`,
-      };
-    }
-
-    if (!storeRef) {
-      storeRef = product.store;
-    } else if (storeRef.id !== product.store.id) {
-      return {
-        ok: false,
-        status: 400,
-        code: 'MULTI_STORE_CART_NOT_ALLOWED',
-        error:
-          'Todos los productos de la orden deben pertenecer a la misma tienda para operar en un único pago Split y un solo envío.',
-      };
-    }
-
-    if (requirePurchaseChecks && buyerId && product.store.ownerId === buyerId) {
-      return { ok: false, status: 400, error: 'No podés comprar tu propia publicación.' };
-    }
-
-    if (product.currency !== 'ARS') {
-      return {
-        ok: false,
-        status: 400,
-        error: `"${product.title}" está publicada en ${product.currency} y no opera por checkout en pesos.`,
-      };
-    }
-
-    if (requirePurchaseChecks && product.status !== 'DISPONIBLE') {
-      return { ok: false, status: 400, error: `"${product.title}" ya no se encuentra disponible.` };
-    }
-
-    if (product.type === 'PRODUCTO') {
-      hasPhysicalItem = true;
-      if (product.deliveryMode === 'DELIVERY_ONLY') {
-        allowsPickupFallback = false;
-      }
-      if (deliveryType) {
-        const deliveryError = validateProductDeliveryMode(
-          product.type,
-          product.deliveryMode,
-          deliveryType
-        );
-        if (deliveryError) {
-          return { ok: false, status: 400, error: `${product.title}: ${deliveryError}` };
-        }
-      }
-    }
-
-    const hasVariants = product.variants.length > 0;
-    let chosenVariant: (typeof product.variants)[number] | null = null;
-
-    if (hasVariants) {
-      if (!line.variantId) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'VARIANT_REQUIRED',
-          error: `Seleccioná una variante disponible para "${product.title}".`,
-        };
-      }
-      chosenVariant = product.variants.find((v) => v.id === line.variantId) || null;
-      if (!chosenVariant) {
-        return {
-          ok: false,
-          status: 400,
-          code: 'INVALID_VARIANT',
-          error: `La variante elegida no pertenece a "${product.title}" o ya no está activa.`,
-        };
-      }
-    } else if (line.variantId) {
-      return {
-        ok: false,
-        status: 400,
-        code: 'INVALID_VARIANT',
-        error: `"${product.title}" no utiliza variantes.`,
-      };
-    }
-
-    const availableStock = chosenVariant ? chosenVariant.stock : product.stock;
-    const qtyCheck = parseOrderQuantity(line.rawQty, product.type, availableStock);
-    if (qtyCheck.error) {
-      return { ok: false, status: 400, error: `${product.title}: ${qtyCheck.error}` };
-    }
-
-    const unitPrice = round2(
-      chosenVariant && typeof chosenVariant.price === 'number' && chosenVariant.price > 0
-        ? chosenVariant.price
-        : product.price
-    );
-
-    if (unitPrice <= 0) {
-      return { ok: false, status: 400, error: `Precio inválido para "${product.title}".` };
-    }
-
-    resolvedItems.push({
-      productId: product.id,
-      variantId: chosenVariant ? chosenVariant.id : null,
-      titleSnapshot: product.title,
-      variantLabelSnapshot: chosenVariant ? chosenVariant.label : null,
-      unitPrice,
-      quantity: qtyCheck.quantity,
-      lineTotal: round2(unitPrice * qtyCheck.quantity),
-      type: product.type,
-      availableStock,
-    });
-  }
-
-  const subtotal = round2(resolvedItems.reduce((sum, i) => sum + i.lineTotal, 0));
-  const totalUnits = resolvedItems.reduce((sum, i) => sum + i.quantity, 0);
-
-  return {
-    ok: true,
-    store: storeRef!,
-    items: resolvedItems,
-    subtotal,
-    totalUnits,
-    hasPhysicalItem,
-    allowsPickupFallback,
-  };
-};
 
 export const quoteCheckoutBreakdown = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -627,10 +385,7 @@ export const processMercadoPagoBrick = async (req: AuthRequest, res: Response): 
     const mpPayment = new Payment(sellerMpClient);
 
     const payerEmail = brickFormData.payer?.email || buyer?.email || 'comprador@missionvende.com.ar';
-    const itemLabel =
-      evaluation.items.length === 1
-        ? `${evaluation.items[0].quantity > 1 ? `${evaluation.items[0].quantity}x ` : ''}${evaluation.items[0].titleSnapshot}${evaluation.items[0].variantLabelSnapshot ? ` (${evaluation.items[0].variantLabelSnapshot})` : ''}`
-        : `Pedido ${evaluation.store.name} (${evaluation.items.length} artículos)`;
+    const itemLabel = buildOrderDisplayTitle(evaluation.store.name, evaluation.items);
 
     const mpResult = await mpPayment.create({
       body: {
