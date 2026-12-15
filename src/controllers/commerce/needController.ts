@@ -2,90 +2,15 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
-import { Resend } from 'resend';
 import { triggerNeedNlpAnalysis } from '../../services/needNlpService';
 import { notifyUser } from '../../services/notificationService';
+import {
+  dispatchReverseMarketHunterAlerts,
+  getHunterAlertPreferences,
+  upsertHunterAlertPreferences,
+} from '../../services/subscriptionEntitlementService';
 
-const RESEND_API_KEY = process.env.RESEND_API_KEY;
-const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 const NEED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-
-const isReverseMarketEmailAlertsEnabled = (): boolean =>
-  process.env.ENABLE_REVERSE_MARKET_EMAIL_ALERTS === 'true';
-
-const escapeHtml = (raw: string): string => {
-  const amp = String.fromCharCode(38);
-  const map: Record<string, string> = {
-    [amp]: amp + 'amp;',
-    [String.fromCharCode(60)]: amp + 'lt;',
-    [String.fromCharCode(62)]: amp + 'gt;',
-    [String.fromCharCode(34)]: amp + 'quot;',
-    [String.fromCharCode(39)]: amp + '#39;',
-  };
-  return raw.replace(/[&<>"']/g, (ch) => map[ch] || ch);
-};
-
-const dispatchReverseMarketEmailAlerts = async (params: {
-  requesterUserId: string;
-  title: string;
-  description: string;
-  estimatedBudget: number | null;
-}): Promise<void> => {
-  if (!isReverseMarketEmailAlertsEnabled() || !resend) return;
-
-  try {
-    const potentialStores = await prisma.store.findMany({
-      where: {
-        ownerId: { not: params.requesterUserId },
-      },
-      select: {
-        name: true,
-        owner: {
-          select: {
-            name: true,
-            email: true,
-          },
-        },
-      },
-      take: 5,
-      orderBy: { createdAt: 'desc' },
-    });
-
-    const safeTitle = escapeHtml(params.title);
-    const safeDescription = escapeHtml(params.description);
-    const formattedBudget = params.estimatedBudget
-      ? `$${params.estimatedBudget.toLocaleString('es-AR')}`
-      : 'A convenir';
-
-    await Promise.allSettled(
-      potentialStores
-        .filter((store) => Boolean(store.owner.email))
-        .map((store) => {
-          const safeRecipientName = escapeHtml(store.owner.name || store.name || 'Comercio');
-          return resend.emails.send({
-            from: 'Mission Vende <onboarding@resend.dev>',
-            to: store.owner.email,
-            subject: '🔥 ¡Nueva oportunidad de venta en Mercado Inverso!',
-            html: `
-              <div style="font-family: Arial, sans-serif; color: #333; max-width: 600px; margin: 0 auto;">
-                <h3 style="color: #1a237e;">Hola ${safeRecipientName},</h3>
-                <p>Un comprador en Mission Vende acaba de publicar una solicitud en el tablón:</p>
-                <div style="background-color: #f8fafc; padding: 15px; border-left: 4px solid #1a237e; margin: 20px 0;">
-                  <strong>${safeTitle}</strong><br/>
-                  <p style="color: #64748b;">${safeDescription}</p>
-                  <p style="margin-top: 10px; font-weight: bold;">💰 Presupuesto estimado: ${formattedBudget}</p>
-                </div>
-                <p>Ingresá al Mercado Inverso para ver los detalles y enviarle tu propuesta antes que la competencia.</p>
-                <a href="https://mosstall-frontend.vercel.app/se-busca" style="display: inline-block; background-color: #1a237e; color: white; padding: 12px 24px; text-decoration: none; border-radius: 8px; font-weight: bold;">Hacer una oferta</a>
-              </div>
-            `,
-          });
-        })
-    );
-  } catch (matchError) {
-    console.error('Error silencioso en alertas de Mercado Inverso:', matchError);
-  }
-};
 
 export const createNeed = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
@@ -116,6 +41,11 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
       parsedBudget = numeric > 0 ? Math.round(numeric * 100) / 100 : null;
     }
 
+    const cleanCategoryId =
+      typeof categoryId === 'string' && categoryId.trim()
+        ? categoryId.trim().slice(0, 64)
+        : null;
+
     const now = new Date();
     const expiresAt = new Date(now.getTime() + NEED_TTL_MS);
 
@@ -124,6 +54,7 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
         title: cleanTitle,
         description: cleanDescription,
         estimatedBudget: parsedBudget,
+        categoryId: cleanCategoryId,
         userId,
         lastActivityAt: now,
         expiresAt,
@@ -131,6 +62,7 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
       select: {
         id: true,
         userId: true,
+        categoryId: true,
         title: true,
         description: true,
         estimatedBudget: true,
@@ -158,14 +90,17 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
       userId,
       title: cleanTitle,
       description: cleanDescription,
-      categoryId: typeof categoryId === 'string' ? categoryId : null,
+      categoryId: cleanCategoryId,
     });
 
-    void dispatchReverseMarketEmailAlerts({
+    // TASK 69.3: Alertas prioritarias Web Push + canal configurable para Cazadores de Ofertas
+    void dispatchReverseMarketHunterAlerts({
+      needId: newNeed.id,
       requesterUserId: userId,
       title: cleanTitle,
       description: cleanDescription,
       estimatedBudget: parsedBudget,
+      categoryId: cleanCategoryId,
     });
 
     res.status(201).json(newNeed);
@@ -189,6 +124,7 @@ export const getOpenNeeds = async (_req: Request, res: Response): Promise<void> 
       select: {
         id: true,
         userId: true,
+        categoryId: true,
         title: true,
         description: true,
         estimatedBudget: true,
@@ -236,6 +172,7 @@ export const getMyNeeds = async (req: AuthRequest, res: Response): Promise<void>
       orderBy: { updatedAt: 'desc' },
       select: {
         id: true,
+        categoryId: true,
         title: true,
         description: true,
         estimatedBudget: true,
@@ -252,6 +189,52 @@ export const getMyNeeds = async (req: AuthRequest, res: Response): Promise<void>
   } catch (error) {
     console.error('Error al obtener mis búsquedas:', error);
     res.status(500).json({ error: 'Error interno al consultar tus búsquedas.' });
+  }
+};
+
+export const getHunterPreferences = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.userId;
+    if (!userId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+
+    const preferences = await getHunterAlertPreferences(userId);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(preferences);
+  } catch (error) {
+    console.error('Error cargando preferencias de Cazador:', error);
+    res.status(500).json({ error: 'Error al consultar tus preferencias de alertas.' });
+  }
+};
+
+export const updateHunterPreferences = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.userId;
+    if (!userId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+
+    const outcome = await upsertHunterAlertPreferences(userId, {
+      categoryIds: req.body?.categoryIds,
+      enablePriorityPush: req.body?.enablePriorityPush,
+      enableEmailAlerts: req.body?.enableEmailAlerts,
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.status).json({ error: outcome.error });
+      return;
+    }
+
+    res.json({
+      message: 'Preferencias de alertas del Mercado Inverso actualizadas.',
+      preferences: outcome.preferences,
+    });
+  } catch (error) {
+    console.error('Error actualizando preferencias de Cazador:', error);
+    res.status(500).json({ error: 'Error interno al guardar tus preferencias.' });
   }
 };
 

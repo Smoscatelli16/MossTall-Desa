@@ -1,9 +1,11 @@
 // src/controllers/stores/storeController.ts
 import { Request, Response } from 'express';
+import { Prisma, Store, StoreType } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { PRE_KYC_MAX_LISTINGS } from './productController';
 import { scheduleOrphanStorageCleanup } from '../../services/storageCleanupService';
+import { getStoreLeadsAnalytics30d } from '../../services/subscriptionEntitlementService';
 import {
   CURRENT_STORE_TERMS_VERSION,
   cleanHttpUrl,
@@ -16,6 +18,78 @@ import {
   sanitizeStorePublic,
   slugifyStoreName,
 } from '../../services/storeHelper';
+
+const VALID_STORE_TYPES: StoreType[] = [
+  'PRODUCT_STORE',
+  'SERVICE_PROFESSIONAL',
+  'DIGITAL_CREATOR',
+];
+
+// TASK 69.1: Feed liviano para sitemap.xml (exclusivamente tiendas verificadas y publicaciones activas)
+export const getSeoSitemapFeed = async (_req: Request, res: Response) => {
+  try {
+    const [stores, products] = await Promise.all([
+      prisma.store.findMany({
+        where: { isMerchantVerified: true },
+        take: 500,
+        orderBy: { updatedAt: 'desc' },
+        select: {
+          id: true,
+          name: true,
+          updatedAt: true,
+        },
+      }),
+      prisma.product.findMany({
+        where: {
+          status: 'DISPONIBLE',
+          stock: { gt: 0 },
+          store: { isMerchantVerified: true },
+        },
+        take: 2000,
+        orderBy: { updatedAt: 'desc' },
+        select: {
+          id: true,
+          updatedAt: true,
+        },
+      }),
+    ]);
+
+    res.setHeader('Cache-Control', 'public, max-age=1800, stale-while-revalidate=3600');
+    return res.status(200).json({
+      generatedAt: new Date().toISOString(),
+      stores: stores.map((s) => ({
+        id: s.id,
+        slug: slugifyStoreName(s.name) || s.id,
+        updatedAt: s.updatedAt,
+      })),
+      products,
+    });
+  } catch (error) {
+    console.error('❌ [StoreController]: Error generando feed SEO sitemap:', error);
+    return res.status(500).json({ error: 'Error interno al generar índice SEO.' });
+  }
+};
+
+// TASK 69.3: Resumen real de clics/leads de WhatsApp (LeadEvent) en 30 días (anti-IDOR)
+export const getStoreLeadsSummary = async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = req.userId;
+    const storeId = String(req.params.id || '').trim();
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
+    if (!storeId) return res.status(400).json({ error: 'Identificador de tienda inválido.' });
+
+    const outcome = await getStoreLeadsAnalytics30d(storeId, userId);
+    if (!outcome.ok) {
+      return res.status(outcome.status).json({ error: outcome.error });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json(outcome.data);
+  } catch (error) {
+    console.error('❌ [StoreController]: Error en getStoreLeadsSummary:', error);
+    return res.status(500).json({ error: 'Error interno al consultar métricas de leads.' });
+  }
+};
 
 export const getStores = async (_req: Request, res: Response) => {
   try {
@@ -231,7 +305,8 @@ export const createStore = async (req: AuthRequest, res: Response) => {
 
     if (!bankCreds.cbu && !bankCreds.cvu && !bankCreds.alias) {
       return res.status(400).json({
-        error: 'Debes configurar un medio o cuenta de cobro propia (CBU, CVU o Alias) para esta tienda.',
+        error:
+          'Debes configurar un medio o cuenta de cobro propia (CBU, CVU o Alias) para esta tienda.',
       });
     }
 
@@ -263,8 +338,9 @@ export const createStore = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'El DNI debe tener entre 7 y 8 dígitos numéricos.' });
     }
 
-    const validTypes = ['PRODUCT_STORE', 'SERVICE_PROFESSIONAL', 'DIGITAL_CREATOR'];
-    const storeType = validTypes.includes(type) ? type : 'PRODUCT_STORE';
+    const storeType: StoreType = VALID_STORE_TYPES.includes(type as StoreType)
+      ? (type as StoreType)
+      : 'PRODUCT_STORE';
 
     if (storeType === 'SERVICE_PROFESSIONAL') {
       const profProfile = await prisma.professionalProfile.findUnique({
@@ -310,7 +386,7 @@ export const createStore = async (req: AuthRequest, res: Response) => {
       ? new Date()
       : priorVerifiedStore?.kycSubmittedAt || null;
 
-    const cleanedLogoUrl = cleanHttpUrl(logoUrl);
+    const cleanedLogoUrl: string | null = cleanHttpUrl(logoUrl);
     const now = new Date();
     const clientIp = extractClientIp(req);
     const effectiveTermsAccepted = termsAccepted === false ? false : true;
@@ -319,67 +395,69 @@ export const createStore = async (req: AuthRequest, res: Response) => {
         ? termsVersion.trim().slice(0, 20)
         : CURRENT_STORE_TERMS_VERSION;
 
-    const result = await prisma.$transaction(async (tx) => {
-      if (!user.dni && cleanDni) {
-        await tx.user.update({ where: { id: userId }, data: { dni: cleanDni } });
-      }
+    const result: Store = await prisma.$transaction(
+      async (tx: Prisma.TransactionClient): Promise<Store> => {
+        if (!user.dni && cleanDni) {
+          await tx.user.update({ where: { id: userId }, data: { dni: cleanDni } });
+        }
 
-      if (!bankAccountId && saveToWallet) {
-        await persistBankAccountInWalletTx(tx, {
-          userId,
-          storeName: cleanName,
-          bankAccountLabel,
-          bankOrWallet,
-          cbu: bankCreds.cbu,
-          cvu: bankCreds.cvu,
-          alias: bankCreds.alias,
-          holderName,
-          defaultHolderName: user.name,
-          cuitOrDni,
-          fallbackDni: user.dni || cleanDni,
-        });
-      }
+        if (!bankAccountId && saveToWallet) {
+          await persistBankAccountInWalletTx(tx, {
+            userId,
+            storeName: cleanName,
+            bankAccountLabel,
+            bankOrWallet,
+            cbu: bankCreds.cbu,
+            cvu: bankCreds.cvu,
+            alias: bankCreds.alias,
+            holderName,
+            defaultHolderName: user.name,
+            cuitOrDni,
+            fallbackDni: user.dni || cleanDni,
+          });
+        }
 
-      const createdStore = await tx.store.create({
-        data: {
-          name: cleanName,
-          description:
-            typeof description === 'string' && description.trim()
-              ? description.trim().slice(0, 2000)
-              : null,
-          logoUrl: cleanedLogoUrl,
-          type: storeType,
-          cbu: bankCreds.cbu,
-          cvu: bankCreds.cvu,
-          alias: bankCreds.alias,
-          ownerId: userId,
-          isMerchantVerified: canInheritVerification,
-          kycDniFrontUrl: finalFrontUrl,
-          kycDniBackUrl: finalBackUrl,
-          kycSelfieUrl: finalSelfieUrl,
-          kycFallbackReason: finalFallbackReason,
-          kycSubmittedAt: finalSubmittedAt,
-          termsAccepted: effectiveTermsAccepted,
-          termsAcceptedAt: effectiveTermsAccepted ? now : null,
-          termsVersion: effectiveTermsVersion,
-          acceptedIp: clientIp,
-        },
-      });
-
-      if (canInheritVerification && priorVerifiedStore) {
-        await tx.kycAuditLog.create({
+        const createdStore = await tx.store.create({
           data: {
-            storeId: createdStore.id,
-            adminId: 'SYSTEM_KYC_INHERITANCE',
-            action: 'INHERITED_VERIFICATION',
-            reason: `Identidad verificada heredada de tienda activa previa (${priorVerifiedStore.id}).`,
-            ipAddress: clientIp,
+            name: cleanName,
+            description:
+              typeof description === 'string' && description.trim()
+                ? description.trim().slice(0, 2000)
+                : null,
+            logoUrl: cleanedLogoUrl,
+            type: storeType,
+            cbu: bankCreds.cbu,
+            cvu: bankCreds.cvu,
+            alias: bankCreds.alias,
+            ownerId: userId,
+            isMerchantVerified: canInheritVerification,
+            kycDniFrontUrl: finalFrontUrl,
+            kycDniBackUrl: finalBackUrl,
+            kycSelfieUrl: finalSelfieUrl,
+            kycFallbackReason: finalFallbackReason,
+            kycSubmittedAt: finalSubmittedAt,
+            termsAccepted: effectiveTermsAccepted,
+            termsAcceptedAt: effectiveTermsAccepted ? now : null,
+            termsVersion: effectiveTermsVersion,
+            acceptedIp: clientIp,
           },
         });
-      }
 
-      return createdStore;
-    });
+        if (canInheritVerification && priorVerifiedStore) {
+          await tx.kycAuditLog.create({
+            data: {
+              storeId: createdStore.id,
+              adminId: 'SYSTEM_KYC_INHERITANCE',
+              action: 'INHERITED_VERIFICATION',
+              reason: `Identidad verificada heredada de tienda activa previa (${priorVerifiedStore.id}).`,
+              ipAddress: clientIp,
+            },
+          });
+        }
+
+        return createdStore;
+      }
+    );
 
     return res.status(201).json({
       ...sanitizeStoreOwner(result, PRE_KYC_MAX_LISTINGS),
@@ -437,10 +515,9 @@ export const updateStore = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'No tienes permiso para editar esta tienda.' });
     }
 
-    let updateType = store.type;
-    if (type) {
-      const validTypes = ['PRODUCT_STORE', 'SERVICE_PROFESSIONAL', 'DIGITAL_CREATOR'];
-      if (validTypes.includes(type)) updateType = type as any;
+    let updateType: StoreType = store.type;
+    if (type && VALID_STORE_TYPES.includes(type as StoreType)) {
+      updateType = type as StoreType;
     }
 
     const bankCreds = await resolveStoreBankCredentials({
@@ -460,11 +537,11 @@ export const updateStore = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'El DNI debe tener entre 7 y 8 dígitos numéricos.' });
     }
 
-    const validFrontRef =
+    const validFrontRef: string | null =
       kycDniFrontUrl !== undefined ? cleanKycStorageReference(kycDniFrontUrl) : store.kycDniFrontUrl;
-    const validBackRef =
+    const validBackRef: string | null =
       kycDniBackUrl !== undefined ? cleanKycStorageReference(kycDniBackUrl) : store.kycDniBackUrl;
-    const validSelfieRef =
+    const validSelfieRef: string | null =
       kycSelfieUrl !== undefined ? cleanKycStorageReference(kycSelfieUrl) : store.kycSelfieUrl;
 
     const isSubmittingNewKyc = Boolean(
@@ -473,54 +550,57 @@ export const updateStore = async (req: AuthRequest, res: Response) => {
         validSelfieRef
     );
 
-    const nextLogoUrl = logoUrl !== undefined ? cleanHttpUrl(logoUrl) : store.logoUrl;
+    const nextLogoUrl: string | null =
+      logoUrl !== undefined ? cleanHttpUrl(logoUrl) : store.logoUrl;
 
-    const updatedStore = await prisma.$transaction(async (tx) => {
-      if (user && !user.dni && cleanDni) {
-        await tx.user.update({ where: { id: userId }, data: { dni: cleanDni } });
-      }
+    const updatedStore: Store = await prisma.$transaction(
+      async (tx: Prisma.TransactionClient): Promise<Store> => {
+        if (user && !user.dni && cleanDni) {
+          await tx.user.update({ where: { id: userId }, data: { dni: cleanDni } });
+        }
 
-      if (!bankAccountId && saveToWallet && (bankCreds.cbu || bankCreds.cvu || bankCreds.alias)) {
-        await persistBankAccountInWalletTx(tx, {
-          userId,
-          storeName: name ? String(name).trim() : store.name,
-          bankAccountLabel,
-          bankOrWallet,
-          cbu: bankCreds.cbu,
-          cvu: bankCreds.cvu,
-          alias: bankCreds.alias,
-          holderName,
-          cuitOrDni,
+        if (!bankAccountId && saveToWallet && (bankCreds.cbu || bankCreds.cvu || bankCreds.alias)) {
+          await persistBankAccountInWalletTx(tx, {
+            userId,
+            storeName: name ? String(name).trim() : store.name,
+            bankAccountLabel,
+            bankOrWallet,
+            cbu: bankCreds.cbu,
+            cvu: bankCreds.cvu,
+            alias: bankCreds.alias,
+            holderName,
+            cuitOrDni,
+          });
+        }
+
+        return tx.store.update({
+          where: { id },
+          data: {
+            name: name !== undefined ? String(name).trim().slice(0, 120) : store.name,
+            description:
+              description !== undefined
+                ? typeof description === 'string'
+                  ? description.trim().slice(0, 2000)
+                  : null
+                : store.description,
+            logoUrl: nextLogoUrl,
+            type: updateType,
+            cbu: bankCreds.cbu,
+            cvu: bankCreds.cvu,
+            alias: bankCreds.alias,
+            kycDniFrontUrl: validFrontRef,
+            kycDniBackUrl: validBackRef,
+            kycSelfieUrl: validSelfieRef,
+            ...(isSubmittingNewKyc
+              ? {
+                  kycSubmittedAt: new Date(),
+                  kycFallbackReason: null,
+                }
+              : {}),
+          },
         });
       }
-
-      return tx.store.update({
-        where: { id },
-        data: {
-          name: name !== undefined ? String(name).trim().slice(0, 120) : store.name,
-          description:
-            description !== undefined
-              ? typeof description === 'string'
-                ? description.trim().slice(0, 2000)
-                : null
-              : store.description,
-          logoUrl: nextLogoUrl,
-          type: updateType,
-          cbu: bankCreds.cbu,
-          cvu: bankCreds.cvu,
-          alias: bankCreds.alias,
-          kycDniFrontUrl: validFrontRef,
-          kycDniBackUrl: validBackRef,
-          kycSelfieUrl: validSelfieRef,
-          ...(isSubmittingNewKyc
-            ? {
-                kycSubmittedAt: new Date(),
-                kycFallbackReason: null,
-              }
-            : {}),
-        },
-      });
-    });
+    );
 
     if (logoUrl !== undefined && store.logoUrl && store.logoUrl !== nextLogoUrl) {
       scheduleOrphanStorageCleanup([store.logoUrl]);

@@ -14,6 +14,10 @@ import {
   retryShipmentDispatch,
 } from '../controllers/admin/adminEscrowController';
 import { getIntelligenceDashboard } from '../controllers/admin/adminIntelligenceController';
+import {
+  exportAccountingReport,
+  getAccountingSummary,
+} from '../controllers/admin/adminAccountingController';
 
 const router = Router();
 
@@ -36,5 +40,9 @@ router.post('/shipments/:shipmentId/retry-dispatch', retryShipmentDispatch);
 
 // Tablero de Inteligencia Territorial y Analítica (con caché TTL)
 router.get('/intelligence', getIntelligenceDashboard);
+
+// Reportes y Exportación Contable SAS (CSV / XLSX auditados)
+router.get('/accounting/summary', getAccountingSummary);
+router.get('/accounting/export', exportAccountingReport);
 
 export default router;

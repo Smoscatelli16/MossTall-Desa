@@ -8,9 +8,14 @@ export type AdminAuditAction =
   | 'ESCROW_REFUND'
   | 'ASSISTED_DELIVERY'
   | 'DISPATCH_RETRY'
-  | 'DISPUTE_RESOLVE';
+  | 'DISPUTE_RESOLVE'
+  | 'ACCOUNTING_EXPORT';
 
-export type AdminAuditEntity = 'TRANSACTION' | 'SHIPMENT' | 'DISPUTE';
+export type AdminAuditEntity =
+  | 'TRANSACTION'
+  | 'SHIPMENT'
+  | 'DISPUTE'
+  | 'ACCOUNTING_REPORT';
 
 export interface AdminAuditPayload {
   adminId: string;

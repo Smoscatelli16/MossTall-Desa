@@ -156,6 +156,19 @@ enum NotificationType {
   SYSTEM
 }
 
+// BRIEF #069 (Task 69.3): Monetización Modular Opcional (Alertas / B2B / Destacados)
+enum EntitlementModule {
+  REVERSE_MARKET_HUNTER
+  MERCHANT_B2B_ANALYTICS
+  FEATURED_LISTING
+}
+
+enum EntitlementStatus {
+  ACTIVE
+  EXPIRED
+  CANCELLED
+}
+
 // --- MODELOS DE DATOS ---
 
 // 1. Modelo de CATEGORÍAS JERÁRQUICAS MULTINIVEL (BRIEF #062C - Task 62C.1)
@@ -256,6 +269,9 @@ model User {
   notifications        Notification[]
   pushSubscriptions    PushSubscription[]
 
+  // BRIEF #069 (Task 69.3): Beneficios y suscripciones modulares opcionales
+  entitlements         UserEntitlement[]
+
   @@index([email])
 }
 
@@ -295,19 +311,19 @@ model BankAccount {
 
 // 2.1 Modelo de TIENDA / PERFIL (BRIEF #040 + OAUTH SPLIT #060 + KYC #062A + LEGAL #065)
 model Store {
-  id                  String        @id @default(uuid())
+  id                  String            @id @default(uuid())
 
-  owner               User          @relation("UserStores", fields: [ownerId], references: [id])
+  owner               User              @relation("UserStores", fields: [ownerId], references: [id])
   ownerId             String
 
   name                String
-  description         String?       @db.Text
+  description         String?           @db.Text
   logoUrl             String?
 
   type                StoreType
 
   // TASK 53.4 / 62A.4 / 65.3: Evidencia documental KYC privada (almacenamiento privado)
-  isMerchantVerified  Boolean       @default(false)
+  isMerchantVerified  Boolean           @default(false)
   kycDniFrontUrl      String?
   kycDniBackUrl       String?
   kycSelfieUrl        String?
@@ -315,9 +331,9 @@ model Store {
   kycSubmittedAt      DateTime?
 
   // TASK 65.5: Registro de aceptación legal al abrir tienda
-  termsAccepted       Boolean       @default(false)
+  termsAccepted       Boolean           @default(false)
   termsAcceptedAt     DateTime?
-  termsVersion        String        @default("1.0")
+  termsVersion        String            @default("1.0")
   acceptedIp          String?
 
   // -- DATOS BANCARIOS DESACOPLADOS DEL USUARIO --
@@ -327,24 +343,25 @@ model Store {
 
   // -- BRIEF #060 (TASK 60.1): MERCADO PAGO MARKETPLACE SPLIT (TOKENS CIFRADOS AES-256) --
   mpCollectorId       String?
-  mpAccessToken       String?       @db.Text
-  mpRefreshToken      String?       @db.Text
+  mpAccessToken       String?           @db.Text
+  mpRefreshToken      String?           @db.Text
   mpTokenExpiresAt    DateTime?
   mpConnectedAt       DateTime?
 
   // -- MÉTRICAS INDEPENDIENTES DE LA TIENDA --
-  ratingAverage       Float         @default(0.0)
-  totalReviews        Int           @default(0)
-  totalSales          Int           @default(0)
+  ratingAverage       Float             @default(0.0)
+  totalReviews        Int               @default(0)
+  totalSales          Int               @default(0)
 
-  createdAt           DateTime      @default(now())
-  updatedAt           DateTime      @updatedAt
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
 
-  products            Product[]     @relation("StoreProducts")
-  transactions        Transaction[] @relation("StoreTransactions")
-  address             Address?      @relation("StoreAddress")
+  products            Product[]         @relation("StoreProducts")
+  transactions        Transaction[]     @relation("StoreTransactions")
+  address             Address?          @relation("StoreAddress")
   kycAuditLogs        KycAuditLog[]
   leadEvents          LeadEvent[]
+  entitlements        UserEntitlement[]
 
   @@index([ownerId])
   @@index([isMerchantVerified])
@@ -402,6 +419,29 @@ model LeadEvent {
   @@index([productId, createdAt])
 }
 
+// 2.5 Modelo de BENEFICIOS / SUSCRIPCIONES MODULARES OPCIONALES (BRIEF #069 - Task 69.3)
+model UserEntitlement {
+  id                 String            @id @default(uuid())
+  user               User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userId             String
+  store              Store?            @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  storeId            String?
+  module             EntitlementModule
+  status             EntitlementStatus @default(ACTIVE)
+  categoryIds        String[]          @default([])
+  enablePriorityPush Boolean           @default(true)
+  enableEmailAlerts  Boolean           @default(false)
+  featuredSlots      Int               @default(0)
+  startsAt           DateTime          @default(now())
+  expiresAt          DateTime?
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  @@index([userId, module, status])
+  @@index([storeId, module, status])
+  @@index([module, status, expiresAt])
+}
+
 // 3. Modelo de PERFIL PROFESIONAL (SPEC #010)
 model ProfessionalProfile {
   id              String    @id @default(uuid())
@@ -445,6 +485,9 @@ model Product {
 
   stock             Int               @default(1)
 
+  // BRIEF #069 (Task 69.3): Estructura lista para destacados opcionales sin mezclar tiendas no verificadas
+  featuredUntil     DateTime?
+
   condition         ProductCondition?
   brand             String?
   model             String?
@@ -464,6 +507,7 @@ model Product {
   @@index([categoryId])
   @@index([status])
   @@index([currency])
+  @@index([featuredUntil])
 }
 
 // 4.1 Modelo de VARIANTES DE PRODUCTO CON STOCK PROPIO (BRIEF #068 - Task 68.1)
@@ -500,12 +544,13 @@ model Service {
   transactions    Transaction[]
 }
 
-// -- Modelo de MERCADO INVERSO (Tablón de Necesidades - Brief #038 + NLP #058 + Higiene #068) --
+// -- Modelo de MERCADO INVERSO (Tablón de Necesidades - Brief #038 + NLP #058 + Higiene #068 + Alertas #069) --
 model NeedListing {
   id              String              @id @default(uuid())
   user            User                @relation("UserNeeds", fields: [userId], references: [id])
   userId          String
 
+  categoryId      String?
   title           String
   description     String              @db.Text
   estimatedBudget Float?
@@ -527,6 +572,7 @@ model NeedListing {
   @@index([userId])
   @@index([status])
   @@index([status, lastActivityAt])
+  @@index([categoryId])
   @@index([sentimentLabel])
 }
 
@@ -593,6 +639,7 @@ model Transaction {
   @@index([storeId])
   @@index([state])
   @@index([state, reservedUntil])
+  @@index([state, updatedAt])
 }
 
 // 6.0 Modelo de ÍTEMS DE ORDEN / CARRITO MULTI-PRODUCTO (BRIEF #068 - Task 68.2)
