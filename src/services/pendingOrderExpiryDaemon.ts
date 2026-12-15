@@ -1,15 +1,19 @@
 // src/services/pendingOrderExpiryDaemon.ts
 import { MercadoPagoConfig, Payment } from 'mercadopago';
 import prisma from '../lib/prisma';
-import { restoreProductStock } from './stockService';
+import { restoreOrderItemsStock, restoreProductStock, StockLineItem } from './stockService';
 import { inferOrderQuantityFromAmounts } from '../utils/orderQuantity';
 import { ensureValidStoreMpAccessToken } from '../controllers/auth/mpOAuthController';
 
 const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
 const CHECK_INTERVAL_MS = 5 * 60 * 1000; // Cada 5 minutos
 const LEGACY_PENDING_TTL_MS = 24 * 60 * 60 * 1000; // 24 h para órdenes sin reservedUntil explícito
+const NEED_INACTIVITY_EXPIRY_DAYS = 30;
+const READ_NOTIFICATIONS_RETENTION_DAYS = 60;
 
 let isRunning = false;
+let lastHygieneRunTs = 0;
+const HYGIENE_INTERVAL_MS = 60 * 60 * 1000; // Cada 1 hora
 
 const checkIfApprovedInMercadoPago = async (params: {
   mercadoPagoId: string | null;
@@ -44,6 +48,39 @@ const checkIfApprovedInMercadoPago = async (params: {
   return false;
 };
 
+export const runMarketplaceHygieneMaintenance = async (): Promise<void> => {
+  const now = new Date();
+  const needCutoff = new Date(now.getTime() - NEED_INACTIVITY_EXPIRY_DAYS * 24 * 60 * 60 * 1000);
+  const notificationCutoff = new Date(
+    now.getTime() - READ_NOTIFICATIONS_RETENTION_DAYS * 24 * 60 * 60 * 1000
+  );
+
+  try {
+    // TASK 68.4: Auto-cierre de pedidos de Mercado Inverso (/se-busca) tras 30 días sin actividad
+    await prisma.needListing.updateMany({
+      where: {
+        status: 'OPEN',
+        OR: [
+          { expiresAt: { lte: now } },
+          { expiresAt: null, lastActivityAt: { lte: needCutoff } },
+        ],
+      },
+      data: {
+        status: 'EXPIRED',
+      },
+    });
+
+    // TASK 68.3: Purga periódica de notificaciones antiguas ya leídas
+    await prisma.notification.deleteMany({
+      where: {
+        readAt: { not: null, lte: notificationCutoff },
+      },
+    });
+  } catch (err) {
+    console.warn('⚠️ [HygieneMaintenance]: Error en limpieza periódica:', err);
+  }
+};
+
 export const sweepExpiredPendingOrders = async (): Promise<void> => {
   if (isRunning) return;
   isRunning = true;
@@ -65,6 +102,7 @@ export const sweepExpiredPendingOrders = async (): Promise<void> => {
       select: {
         id: true,
         state: true,
+        storeId: true,
         paymentGateway: true,
         mercadoPagoId: true,
         targetNetAmount: true,
@@ -78,6 +116,14 @@ export const sweepExpiredPendingOrders = async (): Promise<void> => {
             storeId: true,
           },
         },
+        items: {
+          select: {
+            productId: true,
+            variantId: true,
+            quantity: true,
+            product: { select: { type: true } },
+          },
+        },
       },
     });
 
@@ -86,7 +132,7 @@ export const sweepExpiredPendingOrders = async (): Promise<void> => {
         if (order.paymentGateway === 'MERCADO_PAGO' && order.mercadoPagoId) {
           const isApproved = await checkIfApprovedInMercadoPago({
             mercadoPagoId: order.mercadoPagoId,
-            storeId: order.product?.storeId,
+            storeId: order.storeId || order.product?.storeId,
           });
 
           if (isApproved) {
@@ -101,8 +147,19 @@ export const sweepExpiredPendingOrders = async (): Promise<void> => {
           }
         }
 
-        const qtyToRestore =
-          order.product && order.product.type === 'PRODUCTO' && !order.isReverseMarket
+        const multiItemsToRestore: StockLineItem[] = order.items
+          .filter((i) => i.product.type === 'PRODUCTO')
+          .map((i) => ({
+            productId: i.productId,
+            variantId: i.variantId,
+            quantity: i.quantity,
+          }));
+
+        const legacyQtyToRestore =
+          multiItemsToRestore.length === 0 &&
+          order.product &&
+          order.product.type === 'PRODUCTO' &&
+          !order.isReverseMarket
             ? inferOrderQuantityFromAmounts(order.targetNetAmount, order.product.price)
             : 0;
 
@@ -126,13 +183,20 @@ export const sweepExpiredPendingOrders = async (): Promise<void> => {
             },
           });
 
-          if (order.productId && qtyToRestore > 0) {
-            await restoreProductStock(order.productId, qtyToRestore, tx);
+          if (multiItemsToRestore.length > 0) {
+            await restoreOrderItemsStock(multiItemsToRestore, tx);
+          } else if (order.productId && legacyQtyToRestore > 0) {
+            await restoreProductStock(order.productId, legacyQtyToRestore, tx);
           }
         });
       } catch (itemError) {
         console.error(`⚠️ [PendingExpiryDaemon]: Error procesando orden ${order.id}:`, itemError);
       }
+    }
+
+    if (Date.now() - lastHygieneRunTs >= HYGIENE_INTERVAL_MS) {
+      lastHygieneRunTs = Date.now();
+      await runMarketplaceHygieneMaintenance();
     }
   } catch (error) {
     console.error('❌ [PendingExpiryDaemon]: Error en barrido de órdenes pendientes:', error);
@@ -153,4 +217,4 @@ export const startPendingOrderExpiryDaemon = (): void => {
   if (typeof timer.unref === 'function') {
     timer.unref();
   }
-};
+}; 

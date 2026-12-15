@@ -3,23 +3,40 @@ import { Response } from 'express';
 import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
+import { notifyUser } from '../../services/notificationService';
+import { buildTransactionFinancialData } from '../../utils/transactionState';
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
+
+const escapeHtml = (raw: string): string => {
+  const amp = String.fromCharCode(38);
+  const map: Record<string, string> = {
+    [amp]: amp + 'amp;',
+    [String.fromCharCode(60)]: amp + 'lt;',
+    [String.fromCharCode(62)]: amp + 'gt;',
+    [String.fromCharCode(34)]: amp + 'quot;',
+    [String.fromCharCode(39)]: amp + '#39;',
+  };
+  return raw.replace(/[&<>"']/g, (ch) => map[ch] || ch);
+};
 
 // 1. OBTENER MIS CHATS (INBOX)
 export const getInbox = async (req: AuthRequest, res: Response) => {
   try {
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
+
     const chats = await prisma.chatRoom.findMany({
       where: {
         OR: [
           { transaction: { buyerId: userId } },
           { transaction: { sellerId: userId } },
-          { needListing: { userId: userId } },
+          { needListing: { userId } },
           { messages: { some: { senderId: userId } } },
         ],
       },
+      take: 50,
       include: {
         transaction: {
           include: {
@@ -62,11 +79,12 @@ export const getOrCreateChatRoom = async (req: AuthRequest, res: Response) => {
   try {
     const { transactionId } = req.params;
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
 
     const user = await prisma.user.findUnique({ where: { id: userId }, select: { role: true } });
     const isAdmin = user?.role === 'ADMIN';
 
-    let existingChatRoom = await prisma.chatRoom.findUnique({
+    const existingChatRoom = await prisma.chatRoom.findUnique({
       where: { id: transactionId },
       include: {
         transaction: {
@@ -91,13 +109,27 @@ export const getOrCreateChatRoom = async (req: AuthRequest, res: Response) => {
         ) {
           return res.status(403).json({ error: 'No tienes permiso para ver este chat.' });
         }
+      } else if (existingChatRoom.needListing && !isAdmin) {
+        const isCreator = existingChatRoom.needListing.userId === userId;
+        if (!isCreator) {
+          const otherOffererMsg = await prisma.message.findFirst({
+            where: {
+              chatRoomId: existingChatRoom.id,
+              senderId: { not: existingChatRoom.needListing.userId },
+            },
+            select: { senderId: true },
+          });
+          if (otherOffererMsg && otherOffererMsg.senderId !== userId) {
+            return res.status(403).json({ error: 'No tienes permiso para ver este chat.' });
+          }
+        }
       }
       return res.json(existingChatRoom);
     }
 
     const transaction = await prisma.transaction.findUnique({
       where: { id: transactionId },
-      include: { product: true },
+      select: { id: true, buyerId: true, sellerId: true },
     });
 
     if (transaction) {
@@ -131,38 +163,40 @@ export const getOrCreateChatRoom = async (req: AuthRequest, res: Response) => {
 
     const needListing = await prisma.needListing.findUnique({
       where: { id: transactionId },
+      select: { id: true, userId: true, status: true },
     });
 
     if (needListing) {
-      let chatRoom;
-
       if (needListing.userId === userId) {
         return res
           .status(400)
           .json({ error: 'Eres el creador de este anuncio. Revisa tu buzón para ver las ofertas.' });
-      } else {
-        chatRoom = await prisma.chatRoom.findFirst({
-          where: {
-            needListingId: needListing.id,
-            messages: { some: { senderId: userId } },
-          },
+      }
+      if (needListing.status !== 'OPEN') {
+        return res.status(400).json({ error: 'Esta búsqueda ya no está abierta.' });
+      }
+
+      let chatRoom = await prisma.chatRoom.findFirst({
+        where: {
+          needListingId: needListing.id,
+          messages: { some: { senderId: userId } },
+        },
+        include: { needListing: { include: { user: { select: { name: true, id: true } } } } },
+      });
+
+      if (!chatRoom) {
+        chatRoom = await prisma.chatRoom.create({
+          data: { needListingId: needListing.id },
           include: { needListing: { include: { user: { select: { name: true, id: true } } } } },
         });
-
-        if (!chatRoom) {
-          chatRoom = await prisma.chatRoom.create({
-            data: { needListingId: needListing.id },
-            include: { needListing: { include: { user: { select: { name: true, id: true } } } } },
-          });
-        }
       }
       return res.json(chatRoom);
     }
 
-    res.status(404).json({ error: 'Referencia no encontrada.' });
+    return res.status(404).json({ error: 'Referencia no encontrada.' });
   } catch (error) {
     console.error('Error accessing chat:', error);
-    res.status(500).json({ error: 'Error al acceder al chat.' });
+    return res.status(500).json({ error: 'Error al acceder al chat.' });
   }
 };
 
@@ -171,21 +205,40 @@ export const sendMessage = async (req: AuthRequest, res: Response) => {
   try {
     const { chatRoomId, content } = req.body;
     const senderId = req.userId;
+    if (!senderId) return res.status(401).json({ error: 'No autorizado.' });
 
-    if (!content || !content.trim()) return res.status(400).json({ error: 'Mensaje vacío.' });
+    const cleanContent = typeof content === 'string' ? content.trim().slice(0, 2000) : '';
+    if (!cleanContent) return res.status(400).json({ error: 'Mensaje vacío.' });
 
     const chatRoom = await prisma.chatRoom.findUnique({
-      where: { id: chatRoomId },
+      where: { id: String(chatRoomId) },
       include: {
-        transaction: { include: { buyer: true, seller: true } },
-        needListing: { include: { user: true } },
+        transaction: {
+          select: {
+            id: true,
+            state: true,
+            buyerId: true,
+            sellerId: true,
+            buyer: { select: { id: true, name: true, email: true } },
+            seller: { select: { id: true, name: true, email: true } },
+          },
+        },
+        needListing: {
+          select: {
+            id: true,
+            title: true,
+            userId: true,
+            user: { select: { id: true, name: true, email: true } },
+          },
+        },
       },
     });
 
     if (!chatRoom) return res.status(404).json({ error: 'Sala de chat no encontrada.' });
 
+    let receiverId: string | undefined;
     let receiverEmail: string | undefined;
-    let senderName: string | undefined;
+    let senderName = 'Usuario';
 
     if (chatRoom.transaction) {
       if (chatRoom.transaction.state === 'REFUNDED') {
@@ -197,8 +250,11 @@ export const sendMessage = async (req: AuthRequest, res: Response) => {
       const isBuyer = chatRoom.transaction.buyerId === senderId;
       const isSeller = chatRoom.transaction.sellerId === senderId;
 
-      if (!isBuyer && !isSeller) return res.status(403).json({ error: 'No perteneces a este chat.' });
+      if (!isBuyer && !isSeller) {
+        return res.status(403).json({ error: 'No perteneces a este chat.' });
+      }
 
+      receiverId = isBuyer ? chatRoom.transaction.sellerId : chatRoom.transaction.buyerId;
       receiverEmail = isBuyer ? chatRoom.transaction.seller.email : chatRoom.transaction.buyer.email;
       senderName = isBuyer
         ? chatRoom.transaction.buyer?.name || 'Usuario'
@@ -208,49 +264,87 @@ export const sendMessage = async (req: AuthRequest, res: Response) => {
 
       if (isCreator) {
         const otherMessage = await prisma.message.findFirst({
-          where: { chatRoomId, senderId: { not: senderId } },
-          include: { sender: true },
+          where: { chatRoomId: chatRoom.id, senderId: { not: senderId } },
+          include: { sender: { select: { id: true, email: true } } },
         });
+        receiverId = otherMessage?.sender?.id;
         receiverEmail = otherMessage?.sender?.email;
         senderName = chatRoom.needListing.user.name || 'Usuario';
       } else {
+        const otherOffererMsg = await prisma.message.findFirst({
+          where: {
+            chatRoomId: chatRoom.id,
+            senderId: { not: chatRoom.needListing.userId },
+          },
+          select: { senderId: true },
+        });
+        if (otherOffererMsg && otherOffererMsg.senderId !== senderId) {
+          return res.status(403).json({ error: 'No perteneces a este chat.' });
+        }
+
+        receiverId = chatRoom.needListing.userId;
         receiverEmail = chatRoom.needListing.user.email;
-        const offerer = await prisma.user.findUnique({ where: { id: senderId } });
+        const offerer = await prisma.user.findUnique({
+          where: { id: senderId },
+          select: { name: true },
+        });
         senderName = offerer?.name || 'Usuario';
       }
     } else {
       return res.status(400).json({ error: 'Sala inválida.' });
     }
 
+    const now = new Date();
     const message = await prisma.message.create({
       data: {
-        chatRoomId,
-        senderId: senderId!,
-        content,
+        chatRoomId: chatRoom.id,
+        senderId,
+        content: cleanContent,
         isRead: false,
       },
     });
 
     await prisma.chatRoom.update({
-      where: { id: chatRoomId },
-      data: { updatedAt: new Date() },
+      where: { id: chatRoom.id },
+      data: { updatedAt: now },
     });
 
+    if (chatRoom.needListing) {
+      await prisma.needListing
+        .update({
+          where: { id: chatRoom.needListing.id },
+          data: { lastActivityAt: now },
+        })
+        .catch(() => {});
+    }
+
+    if (receiverId && receiverId !== senderId) {
+      notifyUser({
+        userId: receiverId,
+        type: 'CHAT_MESSAGE',
+        title: `Nuevo mensaje de ${senderName}`,
+        body: cleanContent.slice(0, 140),
+        link: `/chat/${chatRoom.transaction?.id || chatRoom.id}`,
+      });
+    }
+
     if (resend && receiverEmail) {
+      const safeSender = escapeHtml(senderName);
+      const safeContent = escapeHtml(cleanContent);
       resend.emails
         .send({
-          from: 'Mission Vende Chat <onboarding@resend.dev>',
+          from: process.env.RESEND_FROM_EMAIL || 'Mission Vende Chat <onboarding@resend.dev>',
           to: receiverEmail,
-          subject: `💬 Nuevo mensaje de ${senderName}`,
-          html: `<p><strong>${senderName}</strong> te escribió:</p><blockquote>"${content}"</blockquote><p>Entra a Mission Vende para responder.</p>`,
+          subject: `💬 Nuevo mensaje de ${senderName.slice(0, 60)}`,
+          html: `<p><strong>${safeSender}</strong> te escribió:</p><blockquote>"${safeContent}"</blockquote><p>Entra a Mission Vende para responder.</p>`,
         })
         .catch(console.error);
     }
 
-    res.status(201).json(message);
+    return res.status(201).json(message);
   } catch (error) {
     console.error('Error sending message:', error);
-    res.status(500).json({ error: 'Error al enviar mensaje.' });
+    return res.status(500).json({ error: 'Error al enviar mensaje.' });
   }
 };
 
@@ -259,10 +353,14 @@ export const getMessages = async (req: AuthRequest, res: Response) => {
   try {
     const { chatRoomId } = req.params;
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
 
     const chatRoom = await prisma.chatRoom.findUnique({
       where: { id: chatRoomId },
-      include: { transaction: true, needListing: true },
+      include: {
+        transaction: { select: { buyerId: true, sellerId: true } },
+        needListing: { select: { userId: true } },
+      },
     });
 
     if (!chatRoom) return res.status(404).json({ error: 'Sala no encontrada.' });
@@ -278,12 +376,26 @@ export const getMessages = async (req: AuthRequest, res: Response) => {
       ) {
         return res.status(403).json({ error: 'Sin permiso.' });
       }
+    } else if (chatRoom.needListing && !isAdmin) {
+      const isCreator = chatRoom.needListing.userId === userId;
+      if (!isCreator) {
+        const otherOffererMsg = await prisma.message.findFirst({
+          where: {
+            chatRoomId,
+            senderId: { not: chatRoom.needListing.userId },
+          },
+          select: { senderId: true },
+        });
+        if (otherOffererMsg && otherOffererMsg.senderId !== userId) {
+          return res.status(403).json({ error: 'Sin permiso.' });
+        }
+      }
     }
 
     if (!isAdmin) {
       await prisma.message.updateMany({
         where: {
-          chatRoomId: chatRoomId,
+          chatRoomId,
           senderId: { not: userId },
           isRead: false,
         },
@@ -294,13 +406,14 @@ export const getMessages = async (req: AuthRequest, res: Response) => {
     const messages = await prisma.message.findMany({
       where: { chatRoomId },
       orderBy: { createdAt: 'asc' },
+      take: 120,
       include: { sender: { select: { name: true, id: true } } },
     });
 
-    res.json(messages);
+    return res.json(messages);
   } catch (error) {
     console.error('Error fetching messages:', error);
-    res.status(500).json({ error: 'Error al cargar mensajes.' });
+    return res.status(500).json({ error: 'Error al cargar mensajes.' });
   }
 };
 
@@ -309,9 +422,10 @@ export const generatePaymentOffer = async (req: AuthRequest, res: Response) => {
   try {
     const { chatRoomId, amount, description } = req.body;
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
 
     const chatRoom = await prisma.chatRoom.findUnique({
-      where: { id: chatRoomId },
+      where: { id: String(chatRoomId) },
       include: { needListing: true, transaction: true },
     });
 
@@ -328,79 +442,95 @@ export const generatePaymentOffer = async (req: AuthRequest, res: Response) => {
     }
 
     const amountNum = parseFloat(amount);
-    if (isNaN(amountNum) || amountNum <= 0) {
+    if (!Number.isFinite(amountNum) || amountNum <= 0) {
       return res.status(400).json({ error: 'Monto inválido.' });
     }
 
     const buyerId = chatRoom.needListing.userId;
-    const sellerId = userId!;
+    const sellerId = userId;
 
-    let sellerStore = await prisma.store.findFirst({ where: { ownerId: sellerId } });
+    const sellerStore = await prisma.store.findFirst({
+      where: { ownerId: sellerId },
+      orderBy: { isMerchantVerified: 'desc' },
+    });
+
     if (!sellerStore) {
-      sellerStore = await prisma.store.create({
-        data: {
-          name: 'Mi Tienda',
-          ownerId: sellerId,
-        } as any,
+      return res.status(403).json({
+        error: 'Debés crear tu perfil comercial antes de generar una oferta de cobro.',
       });
     }
 
-    const phantomProduct = await prisma.product.create({
-      data: {
-        title: description || `Servicio a medida: ${chatRoom.needListing.title}`,
-        description: `Acuerdo privado generado desde el Mercado Inverso.`,
-        price: amountNum,
-        storeId: sellerStore.id,
-        type: 'SERVICIO',
-        status: 'PAUSADO',
-        stock: 1,
-      },
+    const cleanDescription =
+      typeof description === 'string' && description.trim()
+        ? description.trim().slice(0, 180)
+        : `Acuerdo a medida: ${chatRoom.needListing.title}`.slice(0, 180);
+
+    const { prismaData } = buildTransactionFinancialData({
+      productPrice: amountNum,
+      shippingCost: 0,
+      applyGatewaySurcharge: true,
     });
 
-    const platformFee = amountNum * 0.10;
-    const sellerPayout = amountNum - platformFee;
-
-    const transaction = await prisma.transaction.create({
-      data: {
-        buyerId,
-        sellerId,
-        productId: phantomProduct.id,
-        paymentGateway: 'MERCADO_PAGO',
-        state: 'PENDING',
-        amount: amountNum,
-        grossAmount: amountNum,
-        platformFee,
-        taxFeeAmount: platformFee * 0.21,
-        netPlatformFeeAmount: platformFee * 0.79,
-        gatewayFeeAmount: amountNum * 0.0449,
-        sellerPayout,
-        sellerFinalAmount: sellerPayout,
-        targetNetAmount: amountNum,
-      },
-    });
-
-    await prisma.$transaction([
-      prisma.chatRoom.update({
-        where: { id: chatRoomId },
-        data: { transactionId: transaction.id },
-      }),
-      prisma.needListing.update({
-        where: { id: chatRoom.needListing.id },
-        data: { status: 'FULFILLED' },
-      }),
-      prisma.message.create({
+    const transaction = await prisma.$transaction(async (tx) => {
+      const phantomProduct = await tx.product.create({
         data: {
-          chatRoomId,
+          title: cleanDescription,
+          description: 'Acuerdo privado generado desde el Mercado Inverso.',
+          price: amountNum,
+          storeId: sellerStore.id,
+          type: 'SERVICIO',
+          status: 'PAUSADO',
+          stock: 1,
+        },
+      });
+
+      const createdTx = await tx.transaction.create({
+        data: {
+          buyerId,
+          sellerId,
+          storeId: sellerStore.id,
+          productId: phantomProduct.id,
+          paymentGateway: 'MERCADO_PAGO',
+          state: 'PENDING',
+          isReverseMarket: true,
+          ...prismaData,
+          history: { create: { newState: 'PENDING', actorId: sellerId } },
+        },
+      });
+
+      await tx.chatRoom.update({
+        where: { id: chatRoom.id },
+        data: { transactionId: createdTx.id, updatedAt: new Date() },
+      });
+
+      await tx.needListing.update({
+        where: { id: chatRoom.needListing!.id },
+        data: { status: 'FULFILLED', lastActivityAt: new Date() },
+      });
+
+      await tx.message.create({
+        data: {
+          chatRoomId: chatRoom.id,
           senderId: sellerId,
-          content: `💳 He generado un botón de pago seguro por $${amountNum}. Al pagarlo el dinero quedará protegido por Mission Vende hasta que finalice el trabajo.`,
+          content: `💳 He generado un botón de pago seguro por $${amountNum.toLocaleString('es-AR')}. Al pagarlo el dinero quedará protegido por Mission Vende hasta que finalice la operación.`,
           isRead: false,
         },
-      }),
-    ]);
+      });
 
-    res.status(200).json({ message: 'Oferta generada con éxito.', transaction });
+      return createdTx;
+    });
+
+    notifyUser({
+      userId: buyerId,
+      type: 'REVERSE_MARKET_OFFER',
+      title: 'Nueva oferta lista para pagar',
+      body: `Te enviaron una propuesta por "${chatRoom.needListing.title}" ($${amountNum.toLocaleString('es-AR')}).`,
+      link: `/chat/${transaction.id}`,
+    });
+
+    return res.status(200).json({ message: 'Oferta generada con éxito.', transaction });
   } catch (error) {
     console.error('Error al generar oferta:', error);
-    res.status(500).json({ error: 'Error interno al generar la oferta.' });
+    return res.status(500).json({ error: 'Error interno al generar la oferta.' });
   }
 };

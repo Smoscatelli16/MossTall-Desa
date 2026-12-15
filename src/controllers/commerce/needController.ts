@@ -4,23 +4,27 @@ import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { Resend } from 'resend';
 import { triggerNeedNlpAnalysis } from '../../services/needNlpService';
+import { notifyUser } from '../../services/notificationService';
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
+const NEED_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-// Task 64B.1: Desactivado por defecto para resguardar cuota de correos transaccionales
 const isReverseMarketEmailAlertsEnabled = (): boolean =>
   process.env.ENABLE_REVERSE_MARKET_EMAIL_ALERTS === 'true';
 
-const escapeHtml = (raw: string): string =>
-  raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+const escapeHtml = (raw: string): string => {
+  const amp = String.fromCharCode(38);
+  const map: Record<string, string> = {
+    [amp]: amp + 'amp;',
+    [String.fromCharCode(60)]: amp + 'lt;',
+    [String.fromCharCode(62)]: amp + 'gt;',
+    [String.fromCharCode(34)]: amp + 'quot;',
+    [String.fromCharCode(39)]: amp + '#39;',
+  };
+  return raw.replace(/[&<>"']/g, (ch) => map[ch] || ch);
+};
 
-// Lógica encapsulada para futura suscripción de "cazadores de ofertas" (no bloquea el alta)
 const dispatchReverseMarketEmailAlerts = async (params: {
   requesterUserId: string;
   title: string;
@@ -112,12 +116,17 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
       parsedBudget = numeric > 0 ? Math.round(numeric * 100) / 100 : null;
     }
 
+    const now = new Date();
+    const expiresAt = new Date(now.getTime() + NEED_TTL_MS);
+
     const newNeed = await prisma.needListing.create({
       data: {
         title: cleanTitle,
         description: cleanDescription,
         estimatedBudget: parsedBudget,
         userId,
+        lastActivityAt: now,
+        expiresAt,
       },
       select: {
         id: true,
@@ -126,6 +135,8 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
         description: true,
         estimatedBudget: true,
         status: true,
+        lastActivityAt: true,
+        expiresAt: true,
         createdAt: true,
         updatedAt: true,
         user: {
@@ -142,7 +153,6 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
       },
     });
 
-    // Procesamiento en segundo plano sin agregar latencia a la respuesta HTTP
     triggerNeedNlpAnalysis({
       needId: newNeed.id,
       userId,
@@ -167,9 +177,13 @@ export const createNeed = async (req: AuthRequest, res: Response): Promise<void>
 
 export const getOpenNeeds = async (_req: Request, res: Response): Promise<void> => {
   try {
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - NEED_TTL_MS);
+
     const needs = await prisma.needListing.findMany({
       where: {
         status: 'OPEN',
+        OR: [{ expiresAt: { gt: now } }, { expiresAt: null, lastActivityAt: { gt: cutoff } }],
       },
       take: 60,
       select: {
@@ -179,6 +193,8 @@ export const getOpenNeeds = async (_req: Request, res: Response): Promise<void> 
         description: true,
         estimatedBudget: true,
         status: true,
+        lastActivityAt: true,
+        expiresAt: true,
         createdAt: true,
         updatedAt: true,
         user: {
@@ -206,6 +222,99 @@ export const getOpenNeeds = async (_req: Request, res: Response): Promise<void> 
   }
 };
 
+export const getMyNeeds = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.userId;
+    if (!userId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+
+    const myNeeds = await prisma.needListing.findMany({
+      where: { userId },
+      take: 40,
+      orderBy: { updatedAt: 'desc' },
+      select: {
+        id: true,
+        title: true,
+        description: true,
+        estimatedBudget: true,
+        status: true,
+        lastActivityAt: true,
+        expiresAt: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(myNeeds);
+  } catch (error) {
+    console.error('Error al obtener mis búsquedas:', error);
+    res.status(500).json({ error: 'Error interno al consultar tus búsquedas.' });
+  }
+};
+
+export const renewNeed = async (req: AuthRequest, res: Response): Promise<void> => {
+  try {
+    const userId = req.userId;
+    const needId = String(req.params.id || '').trim();
+    if (!userId) {
+      res.status(401).json({ error: 'No autorizado.' });
+      return;
+    }
+    if (!needId) {
+      res.status(400).json({ error: 'Identificador inválido.' });
+      return;
+    }
+
+    const existing = await prisma.needListing.findUnique({
+      where: { id: needId },
+      select: { id: true, userId: true, status: true },
+    });
+
+    if (!existing) {
+      res.status(404).json({ error: 'Búsqueda no encontrada.' });
+      return;
+    }
+    if (existing.userId !== userId) {
+      res.status(403).json({ error: 'No tenés permiso para reactivar esta búsqueda.' });
+      return;
+    }
+    if (existing.status === 'FULFILLED') {
+      res.status(409).json({ error: 'Esta búsqueda ya fue completada con una compra.' });
+      return;
+    }
+
+    const now = new Date();
+    const nextExpiry = new Date(now.getTime() + NEED_TTL_MS);
+
+    const renewed = await prisma.needListing.update({
+      where: { id: existing.id },
+      data: {
+        status: 'OPEN',
+        lastActivityAt: now,
+        expiresAt: nextExpiry,
+      },
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        lastActivityAt: true,
+        expiresAt: true,
+      },
+    });
+
+    res.json({
+      message: 'Búsqueda reactivada por 30 días más en el tablón.',
+      need: renewed,
+    });
+  } catch (error) {
+    console.error('Error reactivando búsqueda:', error);
+    res.status(500).json({ error: 'Error interno al reactivar la búsqueda.' });
+  }
+};
+
 export const acceptNeedOffer = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const buyerId = req.userId;
@@ -230,13 +339,14 @@ export const acceptNeedOffer = async (req: AuthRequest, res: Response): Promise<
     const result = await prisma.$transaction(async (tx) => {
       const need = await tx.needListing.findUnique({ where: { id: String(needId) } });
       if (!need) throw new Error('Necesidad no encontrada en el sistema.');
-      if (need.userId !== buyerId)
+      if (need.userId !== buyerId) {
         throw new Error('Solo el creador del pedido puede aceptar una oferta.');
+      }
       if (need.status !== 'OPEN') throw new Error('Esta solicitud ya fue cerrada o completada.');
 
       await tx.needListing.update({
         where: { id: need.id },
-        data: { status: 'FULFILLED' },
+        data: { status: 'FULFILLED', lastActivityAt: new Date() },
       });
 
       const platformFee = Math.round(amount * 0.05 * 100) / 100;
@@ -258,12 +368,20 @@ export const acceptNeedOffer = async (req: AuthRequest, res: Response): Promise<
         },
       });
 
-      return transaction;
+      return { transaction, needTitle: need.title };
+    });
+
+    notifyUser({
+      userId: String(sellerId),
+      type: 'REVERSE_MARKET_OFFER',
+      title: 'Oferta aceptada en Mercado Inverso',
+      body: `Aceptaron tu propuesta por "${result.needTitle}" ($${amount.toLocaleString('es-AR')}).`,
+      link: `/chat/${result.transaction.id}`,
     });
 
     res.status(200).json({
       message: 'Acuerdo cerrado exitosamente. Transacción generada en el Fideicomiso.',
-      transaction: result,
+      transaction: result.transaction,
     });
   } catch (error: any) {
     console.error('Error puenteando mercado inverso:', error);

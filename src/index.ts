@@ -13,7 +13,7 @@ import {
 import { createRateLimiter } from './middlewares/rateLimitMiddleware';
 import { reverseGeocodeCoordinates } from './controllers/commerce/reverseGeocodeController';
 
-// --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057, #058 y #065) ---
+// --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057, #058, #065 y #068) ---
 import { startEscrowDaemon } from './services/escrowDaemon';
 import { startSpatialInferenceDaemon } from './services/spatialInferenceDaemon';
 import { startSocialGraphDaemon } from './services/socialGraphDaemon';
@@ -39,6 +39,7 @@ import shippingRoutes from './routes/shippingRoutes';
 import adminRoutes from './routes/adminRoutes';
 import mpRoutes from './routes/mpRoutes';
 import legalRoutes from './routes/legalRoutes';
+import notificationRoutes from './routes/notificationRoutes';
 
 dotenv.config();
 registerProcessErrorHandlers();
@@ -141,6 +142,7 @@ app.use('/api', storeRoutes);
 app.use('/api/banners', bannerRoutes);
 app.use('/api/shipping', shippingRoutes);
 app.use('/api/admin', adminRoutes);
+app.use('/api/notifications', notificationRoutes);
 app.use('/api', mpRoutes);
 app.use('/api', legalRoutes);
 

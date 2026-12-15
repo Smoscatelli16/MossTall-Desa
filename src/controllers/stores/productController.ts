@@ -14,12 +14,101 @@ import {
 const ALLOWED_CURRENCIES = ['ARS', 'USD'] as const;
 type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];
 const ALLOWED_DELIVERY_MODES: DeliveryMode[] = ['BOTH', 'DELIVERY_ONLY', 'PICKUP_ONLY'];
+const MAX_VARIANTS_PER_PRODUCT = 30;
 
 const parsedPreKycLimit = Number(process.env.PRE_KYC_MAX_LISTINGS);
 export const PRE_KYC_MAX_LISTINGS =
   Number.isFinite(parsedPreKycLimit) && parsedPreKycLimit >= 1
     ? Math.floor(parsedPreKycLimit)
     : 20;
+
+interface NormalizedVariantInput {
+  id?: string;
+  label: string;
+  sku: string | null;
+  price: number | null;
+  stock: number;
+}
+
+const normalizeVariantsInput = (
+  rawVariants: unknown,
+  listingType: string
+): { variants: NormalizedVariantInput[] | null; error?: string } => {
+  if (rawVariants === undefined || rawVariants === null) {
+    return { variants: null };
+  }
+  if (!Array.isArray(rawVariants)) {
+    return { variants: null, error: 'El formato de variantes es inválido.' };
+  }
+  if (rawVariants.length === 0) {
+    return { variants: [] };
+  }
+  if (listingType !== 'PRODUCTO') {
+    return { variants: null, error: 'Solo los productos físicos admiten variantes con stock propio.' };
+  }
+  if (rawVariants.length > MAX_VARIANTS_PER_PRODUCT) {
+    return {
+      variants: null,
+      error: `Podés cargar hasta ${MAX_VARIANTS_PER_PRODUCT} variantes por publicación.`,
+    };
+  }
+
+  const normalized: NormalizedVariantInput[] = [];
+  const seenLabels = new Set<string>();
+
+  for (const item of rawVariants) {
+    if (!item || typeof item !== 'object') {
+      return { variants: null, error: 'Cada variante debe incluir etiqueta y stock.' };
+    }
+    const rawLabel = typeof (item as any).label === 'string' ? (item as any).label.trim() : '';
+    if (rawLabel.length < 1 || rawLabel.length > 80) {
+      return {
+        variants: null,
+        error: 'Cada variante debe tener una etiqueta de entre 1 y 80 caracteres.',
+      };
+    }
+
+    const labelKey = rawLabel.toLowerCase();
+    if (seenLabels.has(labelKey)) {
+      return { variants: null, error: `La variante "${rawLabel}" está duplicada.` };
+    }
+    seenLabels.add(labelKey);
+
+    const parsedStock = Number((item as any).stock);
+    if (!Number.isInteger(parsedStock) || parsedStock < 0 || parsedStock > 100000) {
+      return {
+        variants: null,
+        error: `El stock de la variante "${rawLabel}" debe ser un entero entre 0 y 100000.`,
+      };
+    }
+
+    const rawPrice = (item as any).price;
+    let parsedPrice: number | null = null;
+    if (rawPrice !== undefined && rawPrice !== null && rawPrice !== '') {
+      const numPrice = Number(rawPrice);
+      if (!Number.isFinite(numPrice) || numPrice <= 0) {
+        return {
+          variants: null,
+          error: `El precio de la variante "${rawLabel}" debe ser mayor a 0.`,
+        };
+      }
+      parsedPrice = numPrice;
+    }
+
+    const rawSku = typeof (item as any).sku === 'string' ? (item as any).sku.trim().slice(0, 60) : '';
+    const rawId = typeof (item as any).id === 'string' && (item as any).id.trim() ? (item as any).id.trim() : undefined;
+
+    normalized.push({
+      id: rawId,
+      label: rawLabel,
+      sku: rawSku || null,
+      price: parsedPrice,
+      stock: parsedStock,
+    });
+  }
+
+  return { variants: normalized };
+};
 
 const extractOptionalViewerId = (req: Request): string | null => {
   const authHeader = req.headers.authorization;
@@ -96,6 +185,18 @@ export const getProductDetail = async (req: Request, res: Response) => {
     const product = await prisma.product.findUnique({
       where: { id },
       include: {
+        variants: {
+          where: { isActive: true },
+          orderBy: { createdAt: 'asc' },
+          select: {
+            id: true,
+            label: true,
+            sku: true,
+            price: true,
+            stock: true,
+            isActive: true,
+          },
+        },
         store: {
           select: {
             id: true,
@@ -326,6 +427,11 @@ export const getUserInventory = async (req: AuthRequest, res: Response) => {
       take: 200,
       orderBy: { createdAt: 'desc' },
       include: {
+        variants: {
+          where: { isActive: true },
+          orderBy: { createdAt: 'asc' },
+          select: { id: true, label: true, sku: true, price: true, stock: true, isActive: true },
+        },
         store: {
           select: {
             id: true,
@@ -370,6 +476,7 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
       mileage,
       stock,
       suggestedCategory,
+      variants,
     } = req.body;
 
     const userId = req.userId;
@@ -389,6 +496,11 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
     const validDeliveryMode = normalizeDeliveryMode(deliveryMode);
     if (!validDeliveryMode) {
       return res.status(400).json({ error: 'Modalidad de entrega no válida.' });
+    }
+
+    const variantCheck = normalizeVariantsInput(variants, String(type));
+    if (variantCheck.error) {
+      return res.status(400).json({ error: variantCheck.error });
     }
 
     const [store, currentStoreProductsCount] = await Promise.all([
@@ -441,7 +553,13 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
 
     const parsedYear = year ? parseInt(String(year), 10) : null;
     const parsedMileage = mileage ? parseInt(String(mileage), 10) : null;
-    const parsedStock = stock ? Math.max(1, parseInt(String(stock), 10) || 1) : 1;
+    const validVariants = variantCheck.variants && variantCheck.variants.length > 0 ? variantCheck.variants : null;
+
+    const effectiveStock = validVariants
+      ? validVariants.reduce((sum, v) => sum + v.stock, 0)
+      : stock
+        ? Math.max(1, parseInt(String(stock), 10) || 1)
+        : 1;
 
     const newProduct = await prisma.product.create({
       data: {
@@ -459,10 +577,31 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
         model: model ? String(model).trim().slice(0, 80) : null,
         year: parsedYear && Number.isFinite(parsedYear) ? parsedYear : null,
         mileage: parsedMileage !== null && Number.isFinite(parsedMileage) ? parsedMileage : null,
-        stock: parsedStock,
+        stock: effectiveStock,
+        status: effectiveStock > 0 ? 'DISPONIBLE' : 'PAUSADO',
         suggestedCategory: suggestedCategory
           ? String(suggestedCategory).trim().slice(0, 100)
           : null,
+        ...(validVariants
+          ? {
+              variants: {
+                create: validVariants.map((v) => ({
+                  label: v.label,
+                  sku: v.sku,
+                  price: v.price,
+                  stock: v.stock,
+                  isActive: true,
+                })),
+              },
+            }
+          : {}),
+      },
+      include: {
+        variants: {
+          where: { isActive: true },
+          orderBy: { createdAt: 'asc' },
+          select: { id: true, label: true, sku: true, price: true, stock: true, isActive: true },
+        },
       },
     });
 
@@ -495,7 +634,7 @@ export const deleteProduct = async (req: AuthRequest, res: Response) => {
 
     const activeTransactions = await prisma.transaction.count({
       where: {
-        productId: id,
+        OR: [{ productId: id }, { items: { some: { productId: id } } }],
         state: { in: ['PENDING', 'PAID_HELD', 'DELIVERY_CONFIRMED', 'DISPUTED'] },
       },
     });
@@ -536,15 +675,30 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
       year,
       mileage,
       suggestedCategory,
+      variants,
     } = req.body;
 
     const product = await prisma.product.findUnique({
       where: { id },
-      select: { id: true, type: true, images: true, store: { select: { ownerId: true } } },
+      select: {
+        id: true,
+        type: true,
+        images: true,
+        store: { select: { ownerId: true } },
+        variants: {
+          where: { isActive: true },
+          select: { id: true },
+        },
+      },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
     if (product.store.ownerId !== userId) {
       return res.status(403).json({ error: 'No tienes permiso.' });
+    }
+
+    const variantCheck = normalizeVariantsInput(variants, product.type);
+    if (variantCheck.error) {
+      return res.status(400).json({ error: variantCheck.error });
     }
 
     const updateData: Prisma.ProductUpdateInput = {};
@@ -555,7 +709,7 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
         updateData.status = upperStatus;
       }
     }
-    if (stock !== undefined) {
+    if (stock !== undefined && variantCheck.variants === null) {
       const parsed = Number(stock);
       if (Number.isFinite(parsed)) updateData.stock = Math.max(0, Math.floor(parsed));
     }
@@ -618,9 +772,66 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
         : null;
     }
 
-    const updatedProduct = await prisma.product.update({
-      where: { id },
-      data: updateData,
+    const updatedProduct = await prisma.$transaction(async (tx) => {
+      if (variantCheck.variants !== null) {
+        const existingIds = new Set(product.variants.map((v) => v.id));
+        const keptIds = new Set<string>();
+
+        for (const v of variantCheck.variants) {
+          if (v.id && existingIds.has(v.id)) {
+            keptIds.add(v.id);
+            await tx.productVariant.update({
+              where: { id: v.id },
+              data: {
+                label: v.label,
+                sku: v.sku,
+                price: v.price,
+                stock: v.stock,
+                isActive: true,
+              },
+            });
+          } else {
+            await tx.productVariant.create({
+              data: {
+                productId: id,
+                label: v.label,
+                sku: v.sku,
+                price: v.price,
+                stock: v.stock,
+                isActive: true,
+              },
+            });
+          }
+        }
+
+        const idsToDeactivate = Array.from(existingIds).filter((vid) => !keptIds.has(vid));
+        if (idsToDeactivate.length > 0) {
+          await tx.productVariant.updateMany({
+            where: { id: { in: idsToDeactivate }, productId: id },
+            data: { isActive: false, stock: 0 },
+          });
+        }
+
+        if (variantCheck.variants.length > 0) {
+          const totalVariantStock = variantCheck.variants.reduce((sum, v) => sum + v.stock, 0);
+          updateData.stock = totalVariantStock;
+          if (totalVariantStock <= 0) {
+            updateData.status = 'PAUSADO';
+          }
+        }
+      }
+
+      return tx.product.update({
+        where: { id },
+        data: updateData,
+        include: {
+          variants: {
+            where: { isActive: true },
+            orderBy: { createdAt: 'asc' },
+            select: { id: true, label: true, sku: true, price: true, stock: true, isActive: true },
+          },
+        },
+      });
     });
 
     if (nextImagesList !== null) {

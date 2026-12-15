@@ -1,8 +1,9 @@
-//src/controllers/stores/questionController.ts
+// src/controllers/stores/questionController.ts
 import { Response } from 'express';
 import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
+import { notifyUser } from '../../services/notificationService';
 
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
@@ -187,6 +188,14 @@ export const createQuestion = async (req: AuthRequest, res: Response) => {
       },
     });
 
+    notifyUser({
+      userId: product.store.ownerId,
+      type: 'QUESTION_RECEIVED',
+      title: `Nueva pregunta en ${product.title.slice(0, 60)}`,
+      body: boundedContent.slice(0, 140),
+      link: `/product/${product.id}`,
+    });
+
     if (resend && product.store.owner.email) {
       const safeTitle = escapeHtml(product.title);
       const safeContent = escapeHtml(boundedContent);
@@ -196,7 +205,12 @@ export const createQuestion = async (req: AuthRequest, res: Response) => {
           from: process.env.RESEND_FROM_EMAIL || 'Mission Vende <onboarding@resend.dev>',
           to: product.store.owner.email,
           subject: 'Nueva pregunta en: ' + product.title.slice(0, 80),
-          html: '<p>Te preguntaron sobre <strong>' + safeTitle + '</strong>:</p><blockquote>' + safeContent + '</blockquote>',
+          html:
+            '<p>Te preguntaron sobre <strong>' +
+            safeTitle +
+            '</strong>:</p><blockquote>' +
+            safeContent +
+            '</blockquote>',
         })
         .catch(console.error);
     }
@@ -229,6 +243,8 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
       where: { id: questionId },
       select: {
         id: true,
+        askerId: true,
+        productId: true,
         answer: true,
         asker: {
           select: {
@@ -279,6 +295,14 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
       },
     });
 
+    notifyUser({
+      userId: question.askerId,
+      type: 'QUESTION_ANSWERED',
+      title: `Te respondieron sobre ${question.product.title.slice(0, 60)}`,
+      body: boundedAnswer.slice(0, 140),
+      link: `/product/${question.productId}`,
+    });
+
     if (resend && question.asker.email) {
       const safeTitle = escapeHtml(question.product.title);
       const safeAnswer = escapeHtml(boundedAnswer);
@@ -288,7 +312,12 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
           from: process.env.RESEND_FROM_EMAIL || 'Mission Vende <onboarding@resend.dev>',
           to: question.asker.email,
           subject: 'Te respondieron sobre: ' + question.product.title.slice(0, 80),
-          html: '<p>Te respondieron sobre <strong>' + safeTitle + '</strong>:</p><p>Respuesta: <strong>' + safeAnswer + '</strong></p>',
+          html:
+            '<p>Te respondieron sobre <strong>' +
+            safeTitle +
+            '</strong>:</p><p>Respuesta: <strong>' +
+            safeAnswer +
+            '</strong></p>',
         })
         .catch(console.error);
     }

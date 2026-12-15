@@ -34,7 +34,8 @@
     "node-cron": "^4.6.0",
     "posthog-node": "^6.0.6",
     "resend": "^6.6.0",
-    "ua-parser-js": "^2.0.10"
+    "ua-parser-js": "^2.0.10",
+    "web-push": "^4.0.0"
   },
   "devDependencies": {
     "@types/bcryptjs": "^2.4.6",
@@ -45,6 +46,7 @@
     "@types/node": "^20.19.43",
     "@types/node-cron": "^3.0.11",
     "@types/ua-parser-js": "^0.7.39",
+    "@types/web-push": "^3.6.4",
     "nodemon": "^3.1.3",
     "prisma": "^5.22.0",
     "ts-node": "^10.9.2",

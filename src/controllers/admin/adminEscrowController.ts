@@ -4,7 +4,7 @@ import { ShipmentStatus, TransactionState } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { bindService } from '../../services/bindService';
-import { restoreProductStock } from '../../services/stockService';
+import { restoreOrderItemsStock, restoreProductStock, StockLineItem } from '../../services/stockService';
 import { inferOrderQuantityFromAmounts } from '../../utils/orderQuantity';
 import { extractRequestIp, recordAdminAuditLog } from '../../services/adminAuditService';
 import { dispatchShipmentToNeoMandados } from '../../services/neoMandadosDispatchService';
@@ -13,6 +13,7 @@ import {
   executeStorePayoutIfConfigured,
   sendEscrowEmail,
 } from '../../services/escrowPaymentHelper';
+import { notifyUser } from '../../services/notificationService';
 
 const maskAccount = (value?: string | null): string | null => {
   if (!value) return null;
@@ -58,6 +59,16 @@ export const getEscrowOperations = async (req: AuthRequest, res: Response): Prom
         updatedAt: true,
         buyer: { select: { id: true, name: true, email: true, phone: true } },
         seller: { select: { id: true, name: true, email: true, phone: true } },
+        items: {
+          select: {
+            id: true,
+            titleSnapshot: true,
+            variantLabelSnapshot: true,
+            quantity: true,
+            unitPrice: true,
+            lineTotal: true,
+          },
+        },
         product: {
           select: {
             id: true,
@@ -132,6 +143,11 @@ export const getEscrowOperations = async (req: AuthRequest, res: Response): Prom
       platformFee: Number(tx.platformFee),
       sellerPayout: Number(tx.sellerPayout),
       sellerFinalAmount: Number(tx.sellerFinalAmount || tx.sellerPayout),
+      items: tx.items.map((item) => ({
+        ...item,
+        unitPrice: Number(item.unitPrice),
+        lineTotal: Number(item.lineTotal),
+      })),
       shipment: tx.shipment
         ? { ...tx.shipment, shippingCost: Number(tx.shipment.shippingCost) }
         : null,
@@ -186,6 +202,7 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       select: {
         id: true,
         state: true,
+        storeId: true,
         paymentGateway: true,
         amount: true,
         grossAmount: true,
@@ -194,15 +211,25 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
         mercadoPagoId: true,
         isReverseMarket: true,
         buyerId: true,
+        sellerId: true,
         productId: true,
         buyer: { select: { email: true } },
         seller: { select: { email: true } },
+        store: { select: { id: true, cvu: true, cbu: true } },
         product: {
           select: {
             id: true,
             type: true,
             price: true,
             store: { select: { id: true, cvu: true, cbu: true } },
+          },
+        },
+        items: {
+          select: {
+            productId: true,
+            variantId: true,
+            quantity: true,
+            product: { select: { type: true } },
           },
         },
       },
@@ -237,7 +264,11 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
     let forensicTag = `ADMIN_OP_${operatorId}`;
 
     if (action === 'FUNDS_RELEASED') {
-      const targetCvuCbu = transaction.product?.store?.cvu || transaction.product?.store?.cbu;
+      const targetCvuCbu =
+        transaction.store?.cvu ||
+        transaction.store?.cbu ||
+        transaction.product?.store?.cvu ||
+        transaction.product?.store?.cbu;
       const payoutRes = await executeStorePayoutIfConfigured({
         transactionId: transaction.id,
         sellerPayout: Number(transaction.sellerPayout),
@@ -258,7 +289,7 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       if (transaction.paymentGateway === 'MERCADO_PAGO' && transaction.mercadoPagoId) {
         const refundRes = await executeMercadoPagoRefund({
           mercadoPagoId: transaction.mercadoPagoId,
-          storeId: transaction.product?.store?.id,
+          storeId: transaction.storeId || transaction.product?.store?.id,
           idempotencyKey: `admin_refund_${transaction.id}`,
         });
         if (!refundRes.ok) {
@@ -301,10 +332,24 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
     const actorAudit = `${forensicTag}${cleanNoteSuffix}`.slice(0, 240);
     const clientIp = extractRequestIp(req);
 
-    const restoredQty =
-      action === 'REFUNDED' && transaction.product
+    const multiItemsToRestore: StockLineItem[] =
+      action === 'REFUNDED' && !transaction.isReverseMarket
+        ? transaction.items
+            .filter((i) => i.product.type === 'PRODUCTO')
+            .map((i) => ({
+              productId: i.productId,
+              variantId: i.variantId,
+              quantity: i.quantity,
+            }))
+        : [];
+
+    const legacyRestoredQty =
+      action === 'REFUNDED' &&
+      multiItemsToRestore.length === 0 &&
+      transaction.product &&
+      !transaction.isReverseMarket
         ? inferOrderQuantityFromAmounts(transaction.targetNetAmount, transaction.product.price)
-        : 1;
+        : 0;
 
     const updatedTx = await prisma.$transaction(async (tx) => {
       const updated = await tx.transaction.update({
@@ -323,13 +368,15 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
         },
       });
 
-      if (
+      if (multiItemsToRestore.length > 0) {
+        await restoreOrderItemsStock(multiItemsToRestore, tx);
+      } else if (
         action === 'REFUNDED' &&
         transaction.productId &&
         transaction.product?.type === 'PRODUCTO' &&
-        !transaction.isReverseMarket
+        legacyRestoredQty > 0
       ) {
-        await restoreProductStock(transaction.productId, restoredQty, tx);
+        await restoreProductStock(transaction.productId, legacyRestoredQty, tx);
       }
 
       await recordAdminAuditLog(
@@ -349,19 +396,34 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       return updated;
     });
 
+    const shortOrderCode = transaction.id.slice(-6).toUpperCase();
     if (action === 'FUNDS_RELEASED') {
       sendEscrowEmail({
         fromLabel: 'Mission Vende Fideicomiso',
         to: transaction.seller?.email,
         subject: '💰 Fondos liberados por el Fideicomiso Mission Vende',
-        html: `<p>El operador de cumplimiento liberó los fondos de la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong> por $${Number(transaction.sellerPayout).toLocaleString('es-AR')}.</p>`,
+        html: `<p>El operador de cumplimiento liberó los fondos de la orden <strong>#${shortOrderCode}</strong> por $${Number(transaction.sellerPayout).toLocaleString('es-AR')}.</p>`,
+      });
+      notifyUser({
+        userId: transaction.sellerId,
+        type: 'SYSTEM',
+        title: 'Fondos liberados a tu cuenta',
+        body: `Liberamos $${Number(transaction.sellerPayout).toLocaleString('es-AR')} por la orden #${shortOrderCode}.`,
+        link: `/chat/${transaction.id}`,
       });
     } else {
       sendEscrowEmail({
         fromLabel: 'Mission Vende Fideicomiso',
         to: transaction.buyer?.email,
         subject: '↩️ Reembolso procesado por el Fideicomiso Mission Vende',
-        html: `<p>Se procesó el reembolso correspondiente a la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong>.</p>`,
+        html: `<p>Se procesó el reembolso correspondiente a la orden <strong>#${shortOrderCode}</strong>.</p>`,
+      });
+      notifyUser({
+        userId: transaction.buyerId,
+        type: 'SYSTEM',
+        title: 'Reembolso procesado',
+        body: `Se acreditó la devolución de tu orden #${shortOrderCode}.`,
+        link: `/chat/${transaction.id}`,
       });
     }
 
@@ -421,9 +483,12 @@ export const confirmAssistedShipmentDelivery = async (
         transaction: {
           select: {
             id: true,
+            buyerId: true,
+            sellerId: true,
             state: true,
             sellerPayout: true,
             seller: { select: { email: true } },
+            store: { select: { cvu: true, cbu: true } },
             product: { select: { store: { select: { cvu: true, cbu: true } } } },
           },
         },
@@ -455,7 +520,10 @@ export const confirmAssistedShipmentDelivery = async (
 
     if (canReleaseFunds) {
       const targetCvuCbu =
-        shipment.transaction.product?.store?.cvu || shipment.transaction.product?.store?.cbu;
+        shipment.transaction.store?.cvu ||
+        shipment.transaction.store?.cbu ||
+        shipment.transaction.product?.store?.cvu ||
+        shipment.transaction.product?.store?.cbu;
       const payoutRes = await executeStorePayoutIfConfigured({
         transactionId: shipment.transaction.id,
         sellerPayout: Number(shipment.transaction.sellerPayout),
@@ -518,12 +586,28 @@ export const confirmAssistedShipmentDelivery = async (
       return { updatedShipment, updatedTransaction };
     });
 
+    const shortCode = shipment.transaction.id.slice(-6).toUpperCase();
+    notifyUser({
+      userId: shipment.transaction.buyerId,
+      type: 'SHIPMENT_UPDATE',
+      title: 'Entrega confirmada',
+      body: `Tu pedido #${shortCode} fue marcado como entregado.`,
+      link: `/chat/${shipment.transaction.id}`,
+    });
+
     if (canReleaseFunds) {
       sendEscrowEmail({
         fromLabel: 'Mission Vende Fideicomiso',
         to: shipment.transaction.seller?.email,
         subject: '💰 Entrega confirmada y fondos liberados en Mission Vende',
-        html: `<p>Confirmamos la entrega de la orden <strong>#${shipment.transaction.id.slice(-6).toUpperCase()}</strong> y liberamos $${Number(shipment.transaction.sellerPayout).toLocaleString('es-AR')} a tu cuenta.</p>`,
+        html: `<p>Confirmamos la entrega de la orden <strong>#${shortCode}</strong> y liberamos $${Number(shipment.transaction.sellerPayout).toLocaleString('es-AR')} a tu cuenta.</p>`,
+      });
+      notifyUser({
+        userId: shipment.transaction.sellerId,
+        type: 'SHIPMENT_UPDATE',
+        title: 'Entrega confirmada y fondos liberados',
+        body: `Orden #${shortCode} entregada. Se liberaron $${Number(shipment.transaction.sellerPayout).toLocaleString('es-AR')}.`,
+        link: `/chat/${shipment.transaction.id}`,
       });
     }
 
