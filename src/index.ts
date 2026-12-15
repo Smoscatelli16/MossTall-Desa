@@ -10,6 +10,8 @@ import {
   logInfo,
   registerProcessErrorHandlers,
 } from './utils/logger';
+import { createRateLimiter } from './middlewares/rateLimitMiddleware';
+import { reverseGeocodeCoordinates } from './controllers/commerce/reverseGeocodeController';
 
 // --- IMPORTAMOS LOS DAEMONS (BRIEFS #047, #057, #058 y #065) ---
 import { startEscrowDaemon } from './services/escrowDaemon';
@@ -44,10 +46,31 @@ registerProcessErrorHandlers();
 const app: Express = express();
 const PORT = process.env.PORT || 3001;
 
+const configuredFrontendOrigin = (process.env.FRONTEND_URL || '').trim().replace(/\/$/, '');
+
+const isAllowedCorsOrigin = (origin?: string): boolean => {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+      return true;
+    }
+    if (parsed.hostname.endsWith('.vercel.app')) {
+      return true;
+    }
+    if (configuredFrontendOrigin && origin.replace(/\/$/, '') === configuredFrontendOrigin) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+};
+
 app.use(
   cors({
     origin: function (origin, callback) {
-      if (!origin || origin.includes('localhost') || origin.includes('vercel.app')) {
+      if (isAllowedCorsOrigin(origin)) {
         callback(null, true);
       } else {
         callback(new Error('No permitido por CORS'));
@@ -95,6 +118,15 @@ app.get('/health', async (_req: Request, res: Response) => {
 
 // --- TELEMETRÍA DE ENTORNO Y HARDWARE (NON-BLOCKING - BRIEF #056) ---
 app.use(telemetryMiddleware);
+
+// --- PROXY DE GEOCODIFICACIÓN INVERSA CON CACHÉ (TASK 67.2) ---
+const geoReverseLimiter = createRateLimiter({
+  windowMs: 5 * 60 * 1000,
+  maxRequests: 30,
+  keyPrefix: 'geo_reverse',
+  errorMessage: 'Demasiadas consultas de ubicación. Intentá nuevamente en unos minutos.',
+});
+app.get('/api/geo/reverse', geoReverseLimiter, reverseGeocodeCoordinates);
 
 // --- MONTAJE DE RUTAS ---
 app.use('/api/auth', authRoutes);

@@ -1,18 +1,19 @@
 // src/controllers/stores/productController.ts
 import { Request, Response } from 'express';
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
-import { DeliveryMode, ListingType, Prisma, ProductCondition } from '@prisma/client';
+import { DeliveryMode, Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
-import { resolveCategoryBranchIds } from './categoryController';
-import { normalizeSearchText, scoreFuzzyTermAgainstWords } from '../../utils/fuzzySearch';
+import { scheduleOrphanStorageCleanup } from '../../services/storageCleanupService';
+import {
+  normalizeProductCondition,
+  searchPublicProductsCatalog,
+} from '../../services/productSearchService';
 
 const ALLOWED_CURRENCIES = ['ARS', 'USD'] as const;
 type ProductCurrency = (typeof ALLOWED_CURRENCIES)[number];
-
 const ALLOWED_DELIVERY_MODES: DeliveryMode[] = ['BOTH', 'DELIVERY_ONLY', 'PICKUP_ONLY'];
-const ALLOWED_LISTING_TYPES: ListingType[] = ['PRODUCTO', 'SERVICIO', 'INFOPRODUCTO'];
-const ALLOWED_CONDITIONS: ProductCondition[] = ['NUEVO', 'USADO', 'REACONDICIONADO'];
 
 const parsedPreKycLimit = Number(process.env.PRE_KYC_MAX_LISTINGS);
 export const PRE_KYC_MAX_LISTINGS =
@@ -33,6 +34,29 @@ const extractOptionalViewerId = (req: Request): string | null => {
   }
 };
 
+const hashClientIp = (req: Request): string | null => {
+  const forwarded = req.headers['x-forwarded-for'];
+  const rawIp =
+    typeof forwarded === 'string' && forwarded.trim()
+      ? forwarded.split(',')[0].trim()
+      : req.socket.remoteAddress || '';
+  if (!rawIp) return null;
+  const salt = process.env.JWT_SECRET || 'mosstall-lead-salt';
+  return crypto.createHash('sha256').update(`${salt}:${rawIp}`).digest('hex').slice(0, 32);
+};
+
+const formatWhatsappDigits = (rawPhone: string | null | undefined): string | null => {
+  if (!rawPhone) return null;
+  let digits = String(rawPhone).replace(/\D/g, '');
+  if (!digits) return null;
+  if (digits.startsWith('0')) digits = digits.slice(1);
+  if (!digits.startsWith('54')) digits = `54${digits}`;
+  if (digits.startsWith('54') && !digits.startsWith('549') && digits.length === 12) {
+    digits = `549${digits.slice(2)}`;
+  }
+  return digits.length >= 12 ? digits : null;
+};
+
 const normalizeCurrency = (rawCurrency: unknown): ProductCurrency | null => {
   if (rawCurrency === undefined || rawCurrency === null || rawCurrency === '') return 'ARS';
   const upper = String(rawCurrency).trim().toUpperCase();
@@ -45,12 +69,6 @@ const normalizeDeliveryMode = (rawMode: unknown): DeliveryMode | null => {
   return ALLOWED_DELIVERY_MODES.includes(upper) ? upper : null;
 };
 
-const normalizeCondition = (rawCond: unknown): ProductCondition | null => {
-  if (!rawCond) return null;
-  const upper = String(rawCond).trim().toUpperCase() as ProductCondition;
-  return ALLOWED_CONDITIONS.includes(upper) ? upper : null;
-};
-
 const normalizeImagesArray = (rawImages: unknown): string[] => {
   if (!Array.isArray(rawImages)) return [];
   return rawImages
@@ -59,263 +77,11 @@ const normalizeImagesArray = (rawImages: unknown): string[] => {
     .slice(0, 12);
 };
 
-const PUBLIC_PRODUCT_INCLUDE = {
-  store: {
-    select: {
-      id: true,
-      name: true,
-      logoUrl: true,
-      type: true,
-      ownerId: true,
-      isMerchantVerified: true,
-    },
-  },
-  category: {
-    select: {
-      id: true,
-      name: true,
-      slug: true,
-      level: true,
-      parent: {
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          level: true,
-          parent: {
-            select: {
-              id: true,
-              name: true,
-              slug: true,
-              level: true,
-            },
-          },
-        },
-      },
-    },
-  },
-} satisfies Prisma.ProductInclude;
-
-// --- PRODUCTOS PÚBLICOS (SOLO TIENDAS VERIFICADAS KYC + BÚSQUEDA TOLERANTE A TIPEO) ---
+// --- PRODUCTOS PÚBLICOS ---
 export const getPublicProducts = async (req: Request, res: Response) => {
   try {
-    const {
-      search,
-      categoryId,
-      minPrice,
-      maxPrice,
-      sort,
-      condition,
-      brand,
-      minYear,
-      maxYear,
-      maxKm,
-      page,
-      type,
-      currency,
-    } = req.query;
-
-    // TASK 65B.2: Ningún listado o búsqueda pública expone productos de tiendas no verificadas
-    const baseWhere: Prisma.ProductWhereInput = {
-      status: 'DISPONIBLE',
-      stock: { gt: 0 },
-      store: {
-        isMerchantVerified: true,
-      },
-    };
-
-    if (categoryId && String(categoryId).trim() !== '') {
-      const branchIds = await resolveCategoryBranchIds(String(categoryId).trim());
-      baseWhere.categoryId = { in: branchIds };
-    }
-
-    if (type) {
-      const parsedTypes = String(type)
-        .split(',')
-        .map((t) => t.trim().toUpperCase() as ListingType)
-        .filter((t) => ALLOWED_LISTING_TYPES.includes(t));
-      if (parsedTypes.length > 0) baseWhere.type = { in: parsedTypes };
-    }
-
-    if (currency) {
-      const upperCurrency = String(currency).trim().toUpperCase();
-      if (upperCurrency === 'ARS' || upperCurrency === 'USD') {
-        baseWhere.currency = upperCurrency;
-      }
-    }
-
-    const parsedMinPrice = minPrice !== undefined && minPrice !== '' ? Number(minPrice) : null;
-    const parsedMaxPrice = maxPrice !== undefined && maxPrice !== '' ? Number(maxPrice) : null;
-    if (
-      (parsedMinPrice !== null && Number.isFinite(parsedMinPrice) && parsedMinPrice >= 0) ||
-      (parsedMaxPrice !== null && Number.isFinite(parsedMaxPrice) && parsedMaxPrice >= 0)
-    ) {
-      baseWhere.price = {};
-      if (parsedMinPrice !== null && Number.isFinite(parsedMinPrice) && parsedMinPrice >= 0) {
-        baseWhere.price.gte = parsedMinPrice;
-      }
-      if (parsedMaxPrice !== null && Number.isFinite(parsedMaxPrice) && parsedMaxPrice >= 0) {
-        baseWhere.price.lte = parsedMaxPrice;
-      }
-    }
-
-    const validCond = normalizeCondition(condition);
-    if (validCond) baseWhere.condition = validCond;
-
-    if (brand && String(brand).trim()) {
-      baseWhere.brand = { contains: String(brand).trim().slice(0, 60), mode: 'insensitive' };
-    }
-
-    const parsedMinYear = minYear !== undefined && minYear !== '' ? Number(minYear) : null;
-    const parsedMaxYear = maxYear !== undefined && maxYear !== '' ? Number(maxYear) : null;
-    if (
-      (parsedMinYear !== null && Number.isFinite(parsedMinYear)) ||
-      (parsedMaxYear !== null && Number.isFinite(parsedMaxYear))
-    ) {
-      baseWhere.year = {};
-      if (parsedMinYear !== null && Number.isFinite(parsedMinYear)) {
-        baseWhere.year.gte = Math.floor(parsedMinYear);
-      }
-      if (parsedMaxYear !== null && Number.isFinite(parsedMaxYear)) {
-        baseWhere.year.lte = Math.floor(parsedMaxYear);
-      }
-    }
-
-    const parsedMaxKm = maxKm !== undefined && maxKm !== '' ? Number(maxKm) : null;
-    if (parsedMaxKm !== null && Number.isFinite(parsedMaxKm) && parsedMaxKm >= 0) {
-      baseWhere.mileage = { lte: Math.floor(parsedMaxKm) };
-    }
-
-    let orderBy: Prisma.ProductOrderByWithRelationInput = { createdAt: 'desc' };
-    if (sort === 'price_asc') orderBy = { price: 'asc' };
-    if (sort === 'price_desc') orderBy = { price: 'desc' };
-    if (sort === 'oldest') orderBy = { createdAt: 'asc' };
-
-    const rawPage = Number(page);
-    const currentPage =
-      Number.isFinite(rawPage) && rawPage >= 1 ? Math.min(Math.floor(rawPage), 500) : 1;
-    const take = 20;
-    const skip = (currentPage - 1) * take;
-
-    const rawSearch = typeof search === 'string' ? search.trim().slice(0, 100) : '';
-    const terms = rawSearch ? rawSearch.split(/\s+/).filter(Boolean).slice(0, 6) : [];
-
-    const exactWhere: Prisma.ProductWhereInput = { ...baseWhere };
-    if (terms.length > 0) {
-      exactWhere.AND = terms.map((term) => ({
-        OR: [
-          { title: { contains: term, mode: 'insensitive' } },
-          { description: { contains: term, mode: 'insensitive' } },
-          { brand: { contains: term, mode: 'insensitive' } },
-          { model: { contains: term, mode: 'insensitive' } },
-          { category: { name: { contains: term, mode: 'insensitive' } } },
-        ],
-      }));
-    }
-
-    const [exactProducts, exactTotal] = await Promise.all([
-      prisma.product.findMany({
-        where: exactWhere,
-        orderBy,
-        take,
-        skip,
-        include: PUBLIC_PRODUCT_INCLUDE,
-      }),
-      prisma.product.count({ where: exactWhere }),
-    ]);
-
-    if (terms.length > 0 && exactTotal < 5) {
-      const candidates = await prisma.product.findMany({
-        where: baseWhere,
-        orderBy: { createdAt: 'desc' },
-        take: 400,
-        select: {
-          id: true,
-          title: true,
-          brand: true,
-          model: true,
-          category: { select: { name: true } },
-        },
-      });
-
-      const fuzzyScored: Array<{ id: string; score: number }> = [];
-      for (const candidate of candidates) {
-        const corpus = normalizeSearchText(
-          `${candidate.title} ${candidate.brand || ''} ${candidate.model || ''} ${candidate.category?.name || ''}`
-        );
-        const words = corpus.split(' ').filter(Boolean);
-        if (words.length === 0) continue;
-
-        let totalScore = 0;
-        let matchedAll = true;
-        for (const term of terms) {
-          const termScore = scoreFuzzyTermAgainstWords(term, words);
-          if (termScore < 0.55) {
-            matchedAll = false;
-            break;
-          }
-          totalScore += termScore;
-        }
-
-        if (matchedAll) {
-          fuzzyScored.push({ id: candidate.id, score: totalScore / terms.length });
-        }
-      }
-
-      if (fuzzyScored.length > exactTotal) {
-        fuzzyScored.sort((a, b) => b.score - a.score);
-        const matchedIds = fuzzyScored.map((item) => item.id);
-        const fuzzyTotal = matchedIds.length;
-        const isExplicitSort = sort === 'price_asc' || sort === 'price_desc' || sort === 'oldest';
-
-        if (isExplicitSort) {
-          const sortedFuzzyProducts = await prisma.product.findMany({
-            where: { id: { in: matchedIds }, store: { isMerchantVerified: true } },
-            orderBy,
-            take,
-            skip,
-            include: PUBLIC_PRODUCT_INCLUDE,
-          });
-
-          return res.status(200).json({
-            products: sortedFuzzyProducts,
-            pagination: {
-              currentPage,
-              totalPages: Math.ceil(fuzzyTotal / take),
-              totalItems: fuzzyTotal,
-            },
-          });
-        }
-
-        const pageIds = matchedIds.slice(skip, skip + take);
-        const fetched = pageIds.length
-          ? await prisma.product.findMany({
-              where: { id: { in: pageIds }, store: { isMerchantVerified: true } },
-              include: PUBLIC_PRODUCT_INCLUDE,
-            })
-          : [];
-        const byId = new Map(fetched.map((p) => [p.id, p]));
-        const orderedProducts = pageIds.map((id) => byId.get(id)).filter(Boolean);
-
-        return res.status(200).json({
-          products: orderedProducts,
-          pagination: {
-            currentPage,
-            totalPages: Math.ceil(fuzzyTotal / take),
-            totalItems: fuzzyTotal,
-          },
-        });
-      }
-    }
-
-    return res.status(200).json({
-      products: exactProducts,
-      pagination: {
-        currentPage,
-        totalPages: Math.ceil(exactTotal / take),
-        totalItems: exactTotal,
-      },
-    });
+    const result = await searchPublicProductsCatalog(req.query);
+    return res.status(200).json(result);
   } catch (error) {
     console.error('❌ Error crítico en búsqueda:', error);
     return res.status(500).json({ error: 'Error interno al obtener los productos.' });
@@ -343,12 +109,7 @@ export const getProductDetail = async (req: Request, res: Response) => {
             totalSales: true,
             mpCollectorId: true,
             mpAccessToken: true,
-            address: {
-              select: {
-                city: true,
-                province: true,
-              },
-            },
+            address: { select: { city: true, province: true } },
             owner: {
               select: {
                 id: true,
@@ -385,12 +146,7 @@ export const getProductDetail = async (req: Request, res: Response) => {
                 slug: true,
                 level: true,
                 parent: {
-                  select: {
-                    id: true,
-                    name: true,
-                    slug: true,
-                    level: true,
-                  },
+                  select: { id: true, name: true, slug: true, level: true },
                 },
               },
             },
@@ -399,9 +155,7 @@ export const getProductDetail = async (req: Request, res: Response) => {
         questions: {
           take: 40,
           orderBy: { createdAt: 'desc' },
-          include: {
-            asker: { select: { name: true } },
-          },
+          include: { asker: { select: { name: true } } },
         },
       },
     });
@@ -410,7 +164,6 @@ export const getProductDetail = async (req: Request, res: Response) => {
 
     const isOwner = Boolean(viewerId && product.store.ownerId === viewerId);
 
-    // TASK 65B.2: Ocultar a terceros publicaciones cuya tienda aún no completó verificación KYC
     if (!product.store.isMerchantVerified && !isOwner) {
       return res.status(404).json({
         error: 'Producto no disponible o pendiente de verificación comercial.',
@@ -475,7 +228,7 @@ export const getProductDetail = async (req: Request, res: Response) => {
       store: {
         ...safeStore,
         owner: safeOwner,
-        contactPhone: ownerContactPhone || null,
+        hasWhatsappContact: Boolean(formatWhatsappDigits(ownerContactPhone)),
         ratingAverage: effectiveRatingAverage,
         totalReviews: effectiveTotalReviews,
         totalSales: effectiveTotalSales,
@@ -485,6 +238,79 @@ export const getProductDetail = async (req: Request, res: Response) => {
   } catch (error) {
     console.error('Error al obtener el producto:', error);
     return res.status(500).json({ error: 'Error interno al obtener el producto.' });
+  }
+};
+
+export const createProductWhatsappLead = async (req: Request, res: Response) => {
+  try {
+    const productId = String(req.params.id || '').trim();
+    if (!productId) {
+      return res.status(400).json({ error: 'Identificador de publicación inválido.' });
+    }
+
+    const viewerUserId = extractOptionalViewerId(req);
+    const rawSource = typeof req.body?.source === 'string' ? req.body.source.trim() : 'PRODUCT_DETAIL';
+    const cleanSource = rawSource.slice(0, 40) || 'PRODUCT_DETAIL';
+
+    const product = await prisma.product.findUnique({
+      where: { id: productId },
+      select: {
+        id: true,
+        title: true,
+        status: true,
+        stock: true,
+        store: {
+          select: {
+            id: true,
+            name: true,
+            isMerchantVerified: true,
+            owner: { select: { phone: true } },
+          },
+        },
+      },
+    });
+
+    if (!product || !product.store.isMerchantVerified) {
+      return res.status(404).json({ error: 'Publicación no disponible.' });
+    }
+
+    if (product.status !== 'DISPONIBLE' || product.stock <= 0) {
+      return res.status(409).json({ error: 'Esta publicación ya no se encuentra disponible.' });
+    }
+
+    const whatsappDigits = formatWhatsappDigits(product.store.owner.phone);
+    if (!whatsappDigits) {
+      return res.status(422).json({
+        error: 'El comercio aún no tiene un número de WhatsApp habilitado para consultas.',
+      });
+    }
+
+    const userAgent =
+      typeof req.headers['user-agent'] === 'string'
+        ? req.headers['user-agent'].slice(0, 240)
+        : null;
+
+    const lead = await prisma.leadEvent.create({
+      data: {
+        productId: product.id,
+        storeId: product.store.id,
+        viewerUserId,
+        channel: 'WHATSAPP',
+        source: cleanSource,
+        ipHash: hashClientIp(req),
+        userAgent,
+      },
+      select: { id: true, createdAt: true },
+    });
+
+    const messageText = `Hola ${product.store.name}, te consulto por "${product.title}" que vi en Mission Vende.`;
+    const whatsappUrl = `https://wa.me/${whatsappDigits}?text=${encodeURIComponent(messageText)}`;
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(201).json({ leadId: lead.id, whatsappUrl });
+  } catch (error) {
+    console.error('❌ [ProductController]: Error registrando lead de WhatsApp:', error);
+    return res.status(500).json({ error: 'Error interno al generar el contacto por WhatsApp.' });
   }
 };
 
@@ -568,16 +394,9 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
     const [store, currentStoreProductsCount] = await Promise.all([
       prisma.store.findUnique({
         where: { id: String(storeId) },
-        select: {
-          id: true,
-          ownerId: true,
-          type: true,
-          isMerchantVerified: true,
-        },
+        select: { id: true, ownerId: true, type: true, isMerchantVerified: true },
       }),
-      prisma.product.count({
-        where: { storeId: String(storeId) },
-      }),
+      prisma.product.count({ where: { storeId: String(storeId) } }),
     ]);
 
     if (!store) return res.status(404).json({ error: 'La tienda seleccionada no existe.' });
@@ -585,7 +404,6 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
       return res.status(403).json({ error: 'No tienes permisos para publicar en esta tienda.' });
     }
 
-    // TASK 65B.1: Tope de seguridad pre-KYC (hasta 20 publicaciones mientras isMerchantVerified === false)
     if (!store.isMerchantVerified && currentStoreProductsCount >= PRE_KYC_MAX_LISTINGS) {
       return res.status(403).json({
         error: 'PRE_KYC_LIMIT_REACHED',
@@ -636,7 +454,7 @@ export const createProduct = async (req: AuthRequest, res: Response) => {
         storeId: store.id,
         categoryId: String(categoryId),
         type,
-        condition: normalizeCondition(condition),
+        condition: normalizeProductCondition(condition),
         brand: brand ? String(brand).trim().slice(0, 80) : null,
         model: model ? String(model).trim().slice(0, 80) : null,
         year: parsedYear && Number.isFinite(parsedYear) ? parsedYear : null,
@@ -668,7 +486,7 @@ export const deleteProduct = async (req: AuthRequest, res: Response) => {
 
     const product = await prisma.product.findUnique({
       where: { id },
-      include: { store: { select: { ownerId: true } } },
+      select: { id: true, images: true, store: { select: { ownerId: true } } },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
     if (product.store.ownerId !== userId) {
@@ -689,6 +507,8 @@ export const deleteProduct = async (req: AuthRequest, res: Response) => {
     }
 
     await prisma.product.delete({ where: { id } });
+    scheduleOrphanStorageCleanup(product.images);
+
     return res.json({ message: 'Producto eliminado.' });
   } catch (error) {
     console.error('Error eliminando producto:', error);
@@ -720,7 +540,7 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
 
     const product = await prisma.product.findUnique({
       where: { id },
-      include: { store: { select: { ownerId: true } } },
+      select: { id: true, type: true, images: true, store: { select: { ownerId: true } } },
     });
     if (!product) return res.status(404).json({ error: 'Producto no encontrado.' });
     if (product.store.ownerId !== userId) {
@@ -773,11 +593,15 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
       updateData.deliveryMode = validDeliveryMode;
     }
 
-    if (images !== undefined) updateData.images = normalizeImagesArray(images);
+    let nextImagesList: string[] | null = null;
+    if (images !== undefined) {
+      nextImagesList = normalizeImagesArray(images);
+      updateData.images = nextImagesList;
+    }
     if (categoryId !== undefined && categoryId) {
       updateData.category = { connect: { id: String(categoryId) } };
     }
-    if (condition !== undefined) updateData.condition = normalizeCondition(condition);
+    if (condition !== undefined) updateData.condition = normalizeProductCondition(condition);
     if (brand !== undefined) updateData.brand = brand ? String(brand).trim().slice(0, 80) : null;
     if (model !== undefined) updateData.model = model ? String(model).trim().slice(0, 80) : null;
     if (year !== undefined) {
@@ -798,6 +622,13 @@ export const updateProduct = async (req: AuthRequest, res: Response) => {
       where: { id },
       data: updateData,
     });
+
+    if (nextImagesList !== null) {
+      const removedImages = product.images.filter((oldUrl) => !nextImagesList!.includes(oldUrl));
+      if (removedImages.length > 0) {
+        scheduleOrphanStorageCleanup(removedImages);
+      }
+    }
 
     return res.json(updatedProduct);
   } catch (error) {

@@ -327,6 +327,7 @@ model Store {
   products            Product[]     @relation("StoreProducts")
   address             Address?      @relation("StoreAddress")
   kycAuditLogs        KycAuditLog[]
+  leadEvents          LeadEvent[]
 
   @@index([ownerId])
   @@index([isMerchantVerified])
@@ -352,8 +353,8 @@ model KycAuditLog {
 model AdminAuditLog {
   id         String   @id @default(uuid())
   adminId    String
-  action     String   // Ej: "ESCROW_RELEASE", "ESCROW_REFUND", "ASSISTED_DELIVERY", "DISPATCH_RETRY", "DISPUTE_RESOLVE"
-  entityType String   // Ej: "TRANSACTION", "SHIPMENT", "DISPUTE"
+  action     String
+  entityType String
   entityId   String
   oldState   String?
   newState   String?
@@ -364,6 +365,24 @@ model AdminAuditLog {
   @@index([adminId])
   @@index([entityType, entityId])
   @@index([createdAt])
+}
+
+// 2.4 Modelo de REGISTRO AUDITABLE DE LEADS DE WHATSAPP (BRIEF #067 - Task 67.3)
+model LeadEvent {
+  id           String   @id @default(uuid())
+  product      Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  productId    String
+  store        Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  storeId      String
+  viewerUserId String?
+  channel      String   @default("WHATSAPP")
+  source       String   @default("PRODUCT_DETAIL")
+  ipHash       String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+
+  @@index([storeId, createdAt])
+  @@index([productId, createdAt])
 }
 
 // 3. Modelo de PERFIL PROFESIONAL (SPEC #010)
@@ -420,6 +439,7 @@ model Product {
 
   transactions      Transaction[]
   questions         Question[]
+  leadEvents        LeadEvent[]
 
   @@index([storeId])
   @@index([categoryId])

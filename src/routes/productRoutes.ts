@@ -4,6 +4,7 @@ import { getCategories } from '../controllers/stores/categoryController';
 import {
   getPublicProducts,
   getProductDetail,
+  createProductWhatsappLead,
   getUserInventory,
   createProduct,
   deleteProduct,
@@ -11,14 +12,23 @@ import {
 } from '../controllers/stores/productController';
 import { askQuestion, answerQuestion } from '../controllers/stores/questionController';
 import { authMiddleware } from '../middlewares/authMiddleware';
+import { createRateLimiter } from '../middlewares/rateLimitMiddleware';
 
 const router = Router();
+
+const whatsappLeadLimiter = createRateLimiter({
+  windowMs: 10 * 60 * 1000,
+  maxRequests: 15,
+  keyPrefix: 'whatsapp_lead',
+  errorMessage: 'Alcanzaste el límite temporal de consultas por WhatsApp. Intentá nuevamente en unos minutos.',
+});
 
 // --- RUTAS PÚBLICAS ---
 router.get('/categories', getCategories);
 router.get('/categories/tree', getCategories);
 router.get('/products', getPublicProducts);
 router.get('/products/:id', getProductDetail);
+router.post('/products/:id/whatsapp-lead', whatsappLeadLimiter, createProductWhatsappLead);
 
 // --- RUTAS PROTEGIDAS (Requieren Login) ---
 router.get('/user/products', authMiddleware, getUserInventory);

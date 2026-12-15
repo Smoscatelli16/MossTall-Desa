@@ -1,59 +1,24 @@
 // src/controllers/admin/adminEscrowController.ts
 import { Response } from 'express';
 import { ShipmentStatus, TransactionState } from '@prisma/client';
-import { MercadoPagoConfig, PaymentRefund } from 'mercadopago';
-import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { bindService } from '../../services/bindService';
 import { restoreProductStock } from '../../services/stockService';
 import { inferOrderQuantityFromAmounts } from '../../utils/orderQuantity';
-import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
 import { extractRequestIp, recordAdminAuditLog } from '../../services/adminAuditService';
 import { dispatchShipmentToNeoMandados } from '../../services/neoMandadosDispatchService';
-
-const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
-const RESEND_API_KEY = process.env.RESEND_API_KEY;
-
-const platformMpClient = new MercadoPagoConfig({ accessToken: MP_ACCESS_TOKEN });
-const platformRefundClient = new PaymentRefund(platformMpClient);
-const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
+import {
+  executeMercadoPagoRefund,
+  executeStorePayoutIfConfigured,
+  sendEscrowEmail,
+} from '../../services/escrowPaymentHelper';
 
 const maskAccount = (value?: string | null): string | null => {
   if (!value) return null;
   const clean = value.trim();
   if (clean.length <= 4) return '****';
   return `•••• ${clean.slice(-4)}`;
-};
-
-const executeStorePayoutIfConfigured = async (params: {
-  transactionId: string;
-  sellerPayout: number;
-  targetCvuCbu: string | null | undefined;
-  operatorId: string | undefined;
-  concept: string;
-  tagSuffix: string;
-}): Promise<{ ok: true; forensicTag: string } | { ok: false; errorMessage: string }> => {
-  const { transactionId, sellerPayout, targetCvuCbu, operatorId, concept, tagSuffix } = params;
-
-  if (targetCvuCbu && process.env.BIND_API_URL) {
-    const transferResult = await bindService.transferToCVU(
-      targetCvuCbu,
-      sellerPayout,
-      concept,
-      transactionId
-    );
-    if (!transferResult.success) {
-      console.error(`❌ [AdminEscrow]: Fallo BIND en tx ${transactionId}:`, transferResult.error);
-      return {
-        ok: false,
-        errorMessage: 'Fallo en la pasarela bancaria al transferir los fondos al vendedor.',
-      };
-    }
-    return { ok: true, forensicTag: `ADMIN_${operatorId}_BIND_${tagSuffix}` };
-  }
-
-  return { ok: true, forensicTag: `ADMIN_${operatorId}_MANUAL_${tagSuffix}` };
 };
 
 export const getEscrowOperations = async (req: AuthRequest, res: Response): Promise<void> => {
@@ -74,9 +39,7 @@ export const getEscrowOperations = async (req: AuthRequest, res: Response): Prom
               ];
 
     const transactions = await prisma.transaction.findMany({
-      where: {
-        state: { in: allowedFilterStates },
-      },
+      where: { state: { in: allowedFilterStates } },
       orderBy: [{ updatedAt: 'desc' }],
       take: 80,
       select: {
@@ -93,12 +56,8 @@ export const getEscrowOperations = async (req: AuthRequest, res: Response): Prom
         deliveryPinVerifiedAt: true,
         createdAt: true,
         updatedAt: true,
-        buyer: {
-          select: { id: true, name: true, email: true, phone: true },
-        },
-        seller: {
-          select: { id: true, name: true, email: true, phone: true },
-        },
+        buyer: { select: { id: true, name: true, email: true, phone: true } },
+        seller: { select: { id: true, name: true, email: true, phone: true } },
         product: {
           select: {
             id: true,
@@ -174,10 +133,7 @@ export const getEscrowOperations = async (req: AuthRequest, res: Response): Prom
       sellerPayout: Number(tx.sellerPayout),
       sellerFinalAmount: Number(tx.sellerFinalAmount || tx.sellerPayout),
       shipment: tx.shipment
-        ? {
-            ...tx.shipment,
-            shippingCost: Number(tx.shipment.shippingCost),
-          }
+        ? { ...tx.shipment, shippingCost: Number(tx.shipment.shippingCost) }
         : null,
       product: tx.product
         ? {
@@ -246,13 +202,7 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
             id: true,
             type: true,
             price: true,
-            store: {
-              select: {
-                id: true,
-                cvu: true,
-                cbu: true,
-              },
-            },
+            store: { select: { id: true, cvu: true, cbu: true } },
           },
         },
       },
@@ -306,35 +256,16 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
 
     if (action === 'REFUNDED') {
       if (transaction.paymentGateway === 'MERCADO_PAGO' && transaction.mercadoPagoId) {
-        try {
-          const idempotencyKey = `admin_refund_${transaction.id}`;
-          let activeRefundClient = platformRefundClient;
-
-          if (transaction.product?.store?.id) {
-            const storeToken = await ensureValidStoreMpAccessToken(transaction.product.store.id);
-            if (storeToken) {
-              const storeMpClient = new MercadoPagoConfig({
-                accessToken: storeToken.accessToken,
-              });
-              activeRefundClient = new PaymentRefund(storeMpClient);
-            }
-          }
-
-          if (!MP_ACCESS_TOKEN && activeRefundClient === platformRefundClient) {
-            res.status(502).json({ error: 'Credenciales de Mercado Pago no disponibles para reembolso.' });
-            return;
-          }
-
-          const refundResult = await activeRefundClient.create({
-            payment_id: transaction.mercadoPagoId,
-            requestOptions: { idempotencyKey },
-          });
-          forensicTag = `ADMIN_${operatorId}_MP_REFUND_${refundResult.id}`;
-        } catch (mpError: any) {
-          console.error(`❌ [AdminEscrow]: Error MP refund tx ${transaction.id}:`, mpError?.message);
-          res.status(502).json({ error: 'Error procesando el reembolso en Mercado Pago.' });
+        const refundRes = await executeMercadoPagoRefund({
+          mercadoPagoId: transaction.mercadoPagoId,
+          storeId: transaction.product?.store?.id,
+          idempotencyKey: `admin_refund_${transaction.id}`,
+        });
+        if (!refundRes.ok) {
+          res.status(502).json({ error: refundRes.errorMessage });
           return;
         }
+        forensicTag = `ADMIN_${operatorId}_MP_REFUND_${refundRes.refundId}`;
       } else if (transaction.paymentGateway === 'BIND' && process.env.BIND_API_URL) {
         const buyerStore = await prisma.store.findFirst({
           where: { ownerId: transaction.buyerId },
@@ -343,8 +274,7 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
         const buyerCvu = buyerStore?.cvu || buyerStore?.cbu;
         if (!buyerCvu) {
           res.status(400).json({
-            error:
-              'El comprador no tiene CVU/CBU registrado para devolución automática por BIND.',
+            error: 'El comprador no tiene CVU/CBU registrado para devolución automática por BIND.',
           });
           return;
         }
@@ -419,26 +349,20 @@ export const executeAdminEscrowAction = async (req: AuthRequest, res: Response):
       return updated;
     });
 
-    if (resend) {
-      if (action === 'FUNDS_RELEASED' && transaction.seller?.email) {
-        void resend.emails
-          .send({
-            from: 'Mission Vende Fideicomiso <no-reply@missionvende.com>',
-            to: transaction.seller.email,
-            subject: '💰 Fondos liberados por el Fideicomiso Mission Vende',
-            html: `<p>El operador de cumplimiento liberó los fondos de la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong> por $${Number(transaction.sellerPayout).toLocaleString('es-AR')}.</p>`,
-          })
-          .catch(console.error);
-      } else if (action === 'REFUNDED' && transaction.buyer?.email) {
-        void resend.emails
-          .send({
-            from: 'Mission Vende Fideicomiso <no-reply@missionvende.com>',
-            to: transaction.buyer.email,
-            subject: '↩️ Reembolso procesado por el Fideicomiso Mission Vende',
-            html: `<p>Se procesó el reembolso correspondiente a la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong>.</p>`,
-          })
-          .catch(console.error);
-      }
+    if (action === 'FUNDS_RELEASED') {
+      sendEscrowEmail({
+        fromLabel: 'Mission Vende Fideicomiso',
+        to: transaction.seller?.email,
+        subject: '💰 Fondos liberados por el Fideicomiso Mission Vende',
+        html: `<p>El operador de cumplimiento liberó los fondos de la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong> por $${Number(transaction.sellerPayout).toLocaleString('es-AR')}.</p>`,
+      });
+    } else {
+      sendEscrowEmail({
+        fromLabel: 'Mission Vende Fideicomiso',
+        to: transaction.buyer?.email,
+        subject: '↩️ Reembolso procesado por el Fideicomiso Mission Vende',
+        html: `<p>Se procesó el reembolso correspondiente a la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong>.</p>`,
+      });
     }
 
     res.json({
@@ -479,7 +403,6 @@ export const confirmAssistedShipmentDelivery = async (
       return;
     }
 
-    // TASK 66.2: Liberación asistida sin PIN solo para casos excepcionales con nota obligatoria
     const cleanNote = typeof note === 'string' ? note.trim().slice(0, 500) : '';
     if (cleanNote.length < 10) {
       res.status(400).json({
@@ -501,13 +424,7 @@ export const confirmAssistedShipmentDelivery = async (
             state: true,
             sellerPayout: true,
             seller: { select: { email: true } },
-            product: {
-              select: {
-                store: {
-                  select: { cvu: true, cbu: true },
-                },
-              },
-            },
+            product: { select: { store: { select: { cvu: true, cbu: true } } } },
           },
         },
       },
@@ -565,10 +482,7 @@ export const confirmAssistedShipmentDelivery = async (
     const result = await prisma.$transaction(async (tx) => {
       const updatedShipment = await tx.shipment.update({
         where: { id: shipment.id },
-        data: {
-          status: ShipmentStatus.DELIVERED,
-          updatedAt: new Date(),
-        },
+        data: { status: ShipmentStatus.DELIVERED, updatedAt: new Date() },
       });
 
       const updatedTransaction = await tx.transaction.update({
@@ -604,15 +518,13 @@ export const confirmAssistedShipmentDelivery = async (
       return { updatedShipment, updatedTransaction };
     });
 
-    if (canReleaseFunds && resend && shipment.transaction.seller?.email) {
-      void resend.emails
-        .send({
-          from: 'Mission Vende Fideicomiso <no-reply@missionvende.com>',
-          to: shipment.transaction.seller.email,
-          subject: '💰 Entrega confirmada y fondos liberados en Mission Vende',
-          html: `<p>Confirmamos la entrega de la orden <strong>#${shipment.transaction.id.slice(-6).toUpperCase()}</strong> y liberamos $${Number(shipment.transaction.sellerPayout).toLocaleString('es-AR')} a tu cuenta.</p>`,
-        })
-        .catch(console.error);
+    if (canReleaseFunds) {
+      sendEscrowEmail({
+        fromLabel: 'Mission Vende Fideicomiso',
+        to: shipment.transaction.seller?.email,
+        subject: '💰 Entrega confirmada y fondos liberados en Mission Vende',
+        html: `<p>Confirmamos la entrega de la orden <strong>#${shipment.transaction.id.slice(-6).toUpperCase()}</strong> y liberamos $${Number(shipment.transaction.sellerPayout).toLocaleString('es-AR')} a tu cuenta.</p>`,
+      });
     }
 
     res.json({
@@ -628,7 +540,6 @@ export const confirmAssistedShipmentDelivery = async (
   }
 };
 
-// TASK 66.1: Reintento administrativo explícito de despacho hacia Neo Mandados
 export const retryShipmentDispatch = async (req: AuthRequest, res: Response): Promise<void> => {
   try {
     const { shipmentId } = req.params;

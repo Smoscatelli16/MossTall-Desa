@@ -1,222 +1,23 @@
 // src/controllers/commerce/transactionController.ts
 import { Response } from 'express';
-import { MercadoPagoConfig, Preference, PaymentRefund } from 'mercadopago';
-import { Resend } from 'resend';
-import { Prisma, ShipmentStatus } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { AuthRequest } from '../../middlewares/authMiddleware';
 import { bindService } from '../../services/bindService';
 import { round2 } from '../../utils/checkoutCalculator';
-import {
-  inferOrderQuantityFromAmounts,
-  parseOrderQuantity,
-} from '../../utils/orderQuantity';
+import { inferOrderQuantityFromAmounts, parseOrderQuantity } from '../../utils/orderQuantity';
 import { validateProductDeliveryMode } from '../../utils/shippingCalculator';
 import { reserveProductStockAtomic, restoreProductStock } from '../../services/stockService';
+import { buildTransactionFinancialData, validateStateTransition } from '../../utils/transactionState';
+import { generateDeliveryPinMaterial, revealBuyerDeliveryPin } from '../../services/deliveryPinService';
+import { executePinValidatedDelivery } from '../../services/deliveryConfirmationService';
 import {
-  FRONTEND_URL,
-  buildTransactionFinancialData,
-  validateStateTransition,
-} from '../../utils/transactionState';
-import {
-  DELIVERY_PIN_LOCKOUT_MS,
-  MAX_DELIVERY_PIN_ATTEMPTS,
-  generateDeliveryPinMaterial,
-  revealBuyerDeliveryPin,
-  verifyDeliveryPinHash,
-} from '../../services/deliveryPinService';
-import { ensureValidStoreMpAccessToken } from '../auth/mpOAuthController';
+  createMercadoPagoCheckoutPreference,
+  executeMercadoPagoRefund,
+  sendEscrowEmail,
+} from '../../services/escrowPaymentHelper';
 
-const MP_ACCESS_TOKEN = process.env.MP_ACCESS_TOKEN || '';
-const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const PENDING_PRODUCT_RESERVATION_TTL_MS = 24 * 60 * 60 * 1000;
-
-const mpClient = new MercadoPagoConfig({ accessToken: MP_ACCESS_TOKEN });
-const refundClient = new PaymentRefund(mpClient);
-const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
-
-/**
- * Helper compartido para validar el PIN de 4 dígitos contra fuerza bruta (máx 5 intentos / bloqueo 15 min)
- * y ejecutar la transición atómica a DELIVERED + FUNDS_RELEASED.
- */
-const executePinValidatedDelivery = async (params: {
-  transactionId: string;
-  actorId: string;
-  providedPin?: string;
-  requirePinWhenConfigured: boolean;
-}): Promise<
-  | { ok: true; status: number; body: Record<string, unknown> }
-  | { ok: false; status: number; body: Record<string, unknown> }
-> => {
-  const { transactionId, actorId, providedPin, requirePinWhenConfigured } = params;
-
-  const transaction = await prisma.transaction.findUnique({
-    where: { id: transactionId },
-    select: {
-      id: true,
-      buyerId: true,
-      sellerId: true,
-      state: true,
-      sellerPayout: true,
-      deliveryPinHash: true,
-      deliveryPinAttempts: true,
-      deliveryPinLockedUntil: true,
-      deliveryPinVerifiedAt: true,
-      seller: { select: { email: true } },
-      shipment: { select: { id: true, status: true } },
-    },
-  });
-
-  if (!transaction) {
-    return { ok: false, status: 404, body: { error: 'Transacción no encontrada.' } };
-  }
-
-  if (transaction.buyerId !== actorId && transaction.sellerId !== actorId) {
-    return { ok: false, status: 403, body: { error: 'Acceso denegado.' } };
-  }
-
-  if (!validateStateTransition(transaction.state, 'FUNDS_RELEASED')) {
-    return { ok: false, status: 409, body: { error: 'Estado inválido para confirmar entrega.' } };
-  }
-
-  const now = new Date();
-  const mustVerifyPin = Boolean(
-    requirePinWhenConfigured && transaction.deliveryPinHash && !transaction.deliveryPinVerifiedAt
-  );
-
-  if (mustVerifyPin) {
-    if (transaction.deliveryPinLockedUntil && transaction.deliveryPinLockedUntil > now) {
-      const remainingMin = Math.max(
-        1,
-        Math.ceil((transaction.deliveryPinLockedUntil.getTime() - now.getTime()) / 60_000)
-      );
-      return {
-        ok: false,
-        status: 429,
-        body: {
-          code: 'PIN_LOCKED',
-          error: `Demasiados intentos fallidos de PIN. Intentá nuevamente en ${remainingMin} minuto(s).`,
-        },
-      };
-    }
-
-    const cleanPin = typeof providedPin === 'string' || typeof providedPin === 'number'
-      ? String(providedPin).trim()
-      : '';
-
-    if (!/^\d{4}$/.test(cleanPin)) {
-      return {
-        ok: false,
-        status: 400,
-        body: {
-          code: 'PIN_REQUIRED',
-          error: 'Debés ingresar el PIN de entrega de 4 dígitos del comprador.',
-        },
-      };
-    }
-
-    const isPinValid = verifyDeliveryPinHash(cleanPin, transaction.id, transaction.deliveryPinHash);
-
-    if (!isPinValid) {
-      const nextAttempts = transaction.deliveryPinAttempts + 1;
-      const reachedLimit = nextAttempts >= MAX_DELIVERY_PIN_ATTEMPTS;
-
-      await prisma.transaction.update({
-        where: { id: transaction.id },
-        data: {
-          deliveryPinAttempts: reachedLimit ? 0 : nextAttempts,
-          deliveryPinLockedUntil: reachedLimit
-            ? new Date(now.getTime() + DELIVERY_PIN_LOCKOUT_MS)
-            : null,
-        },
-      });
-
-      if (reachedLimit) {
-        return {
-          ok: false,
-          status: 429,
-          body: {
-            code: 'PIN_LOCKED',
-            error:
-              'Superaste el límite de 5 intentos fallidos. La validación de PIN quedó bloqueada por 15 minutos.',
-          },
-        };
-      }
-
-      const attemptsLeft = MAX_DELIVERY_PIN_ATTEMPTS - nextAttempts;
-      return {
-        ok: false,
-        status: 400,
-        body: {
-          code: 'PIN_INVALID',
-          error: `PIN incorrecto. Te quedan ${attemptsLeft} intento(s).`,
-          attemptsLeft,
-        },
-      };
-    }
-  }
-
-  const sellerPayoutNumber = new Prisma.Decimal(transaction.sellerPayout).toNumber();
-  const auditTag = mustVerifyPin ? `PIN_VERIFIED_BY_${actorId}` : actorId;
-
-  const updatedTx = await prisma.$transaction(async (tx) => {
-    if (transaction.shipment && transaction.shipment.status !== ShipmentStatus.DELIVERED) {
-      await tx.shipment.update({
-        where: { id: transaction.shipment.id },
-        data: {
-          status: ShipmentStatus.DELIVERED,
-          updatedAt: now,
-        },
-      });
-    }
-
-    return tx.transaction.update({
-      where: { id: transaction.id },
-      data: {
-        state: 'FUNDS_RELEASED',
-        deliveryPinAttempts: 0,
-        deliveryPinLockedUntil: null,
-        ...(mustVerifyPin ? { deliveryPinVerifiedAt: now } : {}),
-        updatedAt: now,
-        history: {
-          create: {
-            oldState: transaction.state,
-            newState: 'FUNDS_RELEASED',
-            actorId: auditTag,
-          },
-        },
-      },
-      select: {
-        id: true,
-        state: true,
-        deliveryPinVerifiedAt: true,
-        updatedAt: true,
-      },
-    });
-  });
-
-  if (resend && transaction.seller.email) {
-    void resend.emails
-      .send({
-        from: 'Mission Vende Pagos <no-reply@missionvende.com>',
-        to: transaction.seller.email,
-        subject: '💰 ¡Entrega confirmada! Fondos liberados en Mission Vende',
-        html: `<p>Se confirmó la entrega de la orden <strong>#${transaction.id.slice(-6).toUpperCase()}</strong>${mustVerifyPin ? ' mediante PIN de seguridad' : ''}. Se liberaron $${sellerPayoutNumber.toLocaleString('es-AR')} a tu cuenta.</p>`,
-      })
-      .catch(console.error);
-  }
-
-  return {
-    ok: true,
-    status: 200,
-    body: {
-      message: mustVerifyPin
-        ? 'PIN validado correctamente. Entrega confirmada y fondos liberados.'
-        : 'Entrega confirmada y fondos liberados.',
-      transaction: updatedTx,
-    },
-  };
-};
 
 // 1. INIT TRANSACCIÓN BIFURCADA E INTELIGENTE
 export const createTransaction = async (req: AuthRequest, res: Response) => {
@@ -395,31 +196,17 @@ export const createTransaction = async (req: AuthRequest, res: Response) => {
     }
 
     if (paymentGateway === 'MERCADO_PAGO') {
-      const preference = new Preference(mpClient);
-      const mpResult = await preference.create({
-        body: {
-          items: [
-            {
-              id: activeTransaction.id,
-              title: productTitle,
-              quantity: 1,
-              unit_price: buyerTotalAmount,
-              currency_id: 'ARS',
-            },
-          ],
-          back_urls: {
-            success: `${FRONTEND_URL}/checkout/success`,
-            failure: `${FRONTEND_URL}/checkout/failure`,
-            pending: `${FRONTEND_URL}/checkout/pending`,
-          },
-          external_reference: activeTransaction.id,
-        },
+      const paymentUrl = await createMercadoPagoCheckoutPreference({
+        itemId: activeTransaction.id,
+        title: productTitle,
+        unitPrice: buyerTotalAmount,
+        externalReference: activeTransaction.id,
       });
 
       return res.status(201).json({
         transaction: activeTransaction,
         quantity: safeQuantity,
-        paymentUrl: mpResult.init_point,
+        paymentUrl,
       });
     }
 
@@ -499,33 +286,19 @@ export const createDynamicCheckout = async (req: AuthRequest, res: Response) => 
       },
     });
 
-    const preference = new Preference(mpClient);
-    const mpResult = await preference.create({
-      body: {
-        items: [
-          {
-            id: transaction.productId || 'servicio',
-            title:
-              (typeof description === 'string' && description.trim().slice(0, 120)) ||
-              transaction.product?.title ||
-              'Servicio Profesional',
-            quantity: 1,
-            unit_price: amounts.buyerTotal,
-            currency_id: 'ARS',
-          },
-        ],
-        back_urls: {
-          success: `${FRONTEND_URL}/checkout/success`,
-          failure: `${FRONTEND_URL}/checkout/failure`,
-          pending: `${FRONTEND_URL}/checkout/pending`,
-        },
-        external_reference: transaction.id,
-      },
+    const paymentUrl = await createMercadoPagoCheckoutPreference({
+      itemId: transaction.productId || 'servicio',
+      title:
+        (typeof description === 'string' && description.trim().slice(0, 120)) ||
+        transaction.product?.title ||
+        'Servicio Profesional',
+      unitPrice: amounts.buyerTotal,
+      externalReference: transaction.id,
     });
 
     return res.json({
       message: 'Cobro generado exitosamente.',
-      paymentUrl: mpResult.init_point,
+      paymentUrl,
       amount: amounts.buyerTotal,
     });
   } catch (error) {
@@ -534,7 +307,7 @@ export const createDynamicCheckout = async (req: AuthRequest, res: Response) => 
   }
 };
 
-// 3. CONFIRMACIÓN DE ENTREGA DEL COMPRADOR (Exige PIN si la orden física tiene PIN asignado)
+// 3. CONFIRMACIÓN DE ENTREGA DEL COMPRADOR
 export const confirmDelivery = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
@@ -564,7 +337,7 @@ export const confirmDelivery = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 3.1 VERIFICACIÓN DE PIN DE ENTREGA DE 4 DÍGITOS (Task 66.2 — Vendedor en retiro/entrega o Comprador)
+// 3.1 VERIFICACIÓN DE PIN DE ENTREGA DE 4 DÍGITOS
 export const verifyDeliveryPin = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
@@ -653,16 +426,12 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
       },
     });
 
-    if (resend && transaction.seller.email) {
-      void resend.emails
-        .send({
-          from: 'Mission Vende Pagos <no-reply@missionvende.com>',
-          to: transaction.seller.email,
-          subject: '🎉 ¡Fondos Liberados a tu cuenta!',
-          html: `<h1>¡Buenas noticias!</h1><p>El dinero ha sido transferido a tu CBU/CVU terminado en ${targetCvuCbu.slice(-4)}.</p><p><strong>Monto depositado:</strong> $${sellerPayoutNumber.toLocaleString('es-AR')}</p>`,
-        })
-        .catch(console.error);
-    }
+    sendEscrowEmail({
+      fromLabel: 'Mission Vende Pagos',
+      to: transaction.seller.email,
+      subject: '🎉 ¡Fondos Liberados a tu cuenta!',
+      html: `<h1>¡Buenas noticias!</h1><p>El dinero ha sido transferido a tu CBU/CVU terminado en ${targetCvuCbu.slice(-4)}.</p><p><strong>Monto depositado:</strong> $${sellerPayoutNumber.toLocaleString('es-AR')}</p>`,
+    });
 
     return res.json({ message: 'Fondos transferidos exitosamente.', transaction: updatedTransaction });
   } catch (error) {
@@ -671,7 +440,7 @@ export const releaseFunds = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 5. CANCELACIÓN (Restaura cantidad exacta reservada y usa token OAuth de tienda en reembolso MP)
+// 5. CANCELACIÓN (Restaura cantidad exacta reservada y usa helper de reembolso MP OAuth)
 export const cancelTransaction = async (req: AuthRequest, res: Response) => {
   const { id } = req.params;
   const userId = req.userId as string;
@@ -706,28 +475,13 @@ export const cancelTransaction = async (req: AuthRequest, res: Response) => {
     }
 
     if (transaction.paymentGateway === 'MERCADO_PAGO' && transaction.mercadoPagoId) {
-      try {
-        let activeRefundClient = refundClient;
-        if (transaction.product?.storeId) {
-          const storeToken = await ensureValidStoreMpAccessToken(transaction.product.storeId);
-          if (storeToken) {
-            activeRefundClient = new PaymentRefund(
-              new MercadoPagoConfig({ accessToken: storeToken.accessToken })
-            );
-          }
-        }
-
-        const idempotencyKey = `refund_cancel_${transaction.id}`;
-        await activeRefundClient.create({
-          payment_id: transaction.mercadoPagoId,
-          requestOptions: { idempotencyKey },
-        });
-      } catch (mpError: any) {
-        console.error(
-          `❌ [TransactionController]: Fallo MP refund cancel tx ${transaction.id}:`,
-          mpError?.message
-        );
-        return res.status(502).json({ error: 'Error procesando el reembolso en Mercado Pago.' });
+      const refundOutcome = await executeMercadoPagoRefund({
+        mercadoPagoId: transaction.mercadoPagoId,
+        storeId: transaction.product?.storeId,
+        idempotencyKey: `refund_cancel_${transaction.id}`,
+      });
+      if (!refundOutcome.ok) {
+        return res.status(502).json({ error: refundOutcome.errorMessage });
       }
     }
 
@@ -785,7 +539,7 @@ export const deleteTransaction = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 7. POLLING / DETALLE POR ID (PIN visible EXCLUSIVAMENTE para el comprador — Task 66.2)
+// 7. POLLING / DETALLE POR ID (PIN visible EXCLUSIVAMENTE para el comprador)
 export const getTransactionById = async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
@@ -861,7 +615,7 @@ export const getTransactionById = async (req: AuthRequest, res: Response) => {
     return res.json({
       ...safeTx,
       requiresDeliveryPin,
-      deliveryPin: buyerOnlyPin, // null para vendedor o estados cerrados
+      deliveryPin: buyerOnlyPin,
     });
   } catch (error) {
     console.error('Error obteniendo transacción por ID:', error);
@@ -869,7 +623,7 @@ export const getTransactionById = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 8. ATAJO DE TESTING (bloqueado en producción — genera PIN si es producto físico)
+// 8. ATAJO DE TESTING (bloqueado en producción)
 export const simulatePayment = async (req: AuthRequest, res: Response) => {
   if (process.env.NODE_ENV === 'production') {
     return res.status(403).json({ error: 'Operación no permitida en producción.' });

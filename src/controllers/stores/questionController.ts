@@ -1,4 +1,4 @@
-// src/controllers/stores/questionController.ts
+//src/controllers/stores/questionController.ts
 import { Response } from 'express';
 import { Resend } from 'resend';
 import prisma from '../../lib/prisma';
@@ -7,15 +7,115 @@ import { AuthRequest } from '../../middlewares/authMiddleware';
 const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const resend = RESEND_API_KEY ? new Resend(RESEND_API_KEY) : null;
 
-const escapeHtml = (raw: string): string =>
-  raw
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+const escapeHtml = (raw: string): string => {
+  const amp = String.fromCharCode(38);
+  const map: Record<string, string> = {
+    [amp]: amp + 'amp;',
+    [String.fromCharCode(60)]: amp + 'lt;',
+    [String.fromCharCode(62)]: amp + 'gt;',
+    [String.fromCharCode(34)]: amp + 'quot;',
+    [String.fromCharCode(39)]: amp + '#39;',
+  };
+  return raw.replace(/[&<>"']/g, (ch) => map[ch] || ch);
+};
 
-// 1. CREAR PREGUNTA (Soporta POST /products/:id/questions y POST /questions con productId en body)
+const CLASSIFIED_CATEGORY_KEYWORDS = [
+  'vehiculo',
+  'inmueble',
+  'clasificado',
+  'automotor',
+  'propiedad',
+  'alquiler',
+  'terreno',
+];
+
+const normalizeToken = (val?: string | null): string =>
+  String(val || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+const isClassifiedProduct = (product: {
+  currency?: string | null;
+  category?: {
+    name?: string | null;
+    slug?: string | null;
+    parent?: {
+      name?: string | null;
+      slug?: string | null;
+      parent?: { name?: string | null; slug?: string | null } | null;
+    } | null;
+  } | null;
+}): boolean => {
+  if (product.currency === 'USD') return true;
+  const hierarchyText = normalizeToken(
+    [
+      product.category?.name,
+      product.category?.slug,
+      product.category?.parent?.name,
+      product.category?.parent?.slug,
+      product.category?.parent?.parent?.name,
+      product.category?.parent?.parent?.slug,
+    ].join(' ')
+  );
+  return CLASSIFIED_CATEGORY_KEYWORDS.some((kw) => hierarchyText.includes(kw));
+};
+
+const detectExternalContactAttempt = (text: string): string | null => {
+  const normalized = normalizeToken(text);
+
+  if (
+    /\b(whatsapp|whatsap|wasap|wsp|telegram|instagram|insta|facebook|face|tiktok|mercado\s*libre)\b/i.test(
+      normalized
+    )
+  ) {
+    return 'Por seguridad, no se permite mencionar redes sociales ni mensajería externa en preguntas de artículos con Compra Protegida.';
+  }
+
+  if (
+    /(https?:\/\/|www\.|wa\.me\/|t\.me\/|instagram\.com|facebook\.com|\b[a-z0-9-]+\.(com|com\.ar|net|org|ar|io|me|ly)\b)/i.test(
+      text
+    )
+  ) {
+    return 'Por seguridad, no se permiten enlaces o sitios externos en la sección de preguntas.';
+  }
+
+  if (/(^|\s)@[a-z0-9._]{3,}/i.test(text)) {
+    return 'Por seguridad, no se permiten usuarios o arrobas de contacto externo en las preguntas.';
+  }
+
+  const digitGroups = text.match(/(?:\+?\d[\s().-]*){8,}/g);
+  if (digitGroups) {
+    for (const candidate of digitGroups) {
+      const onlyDigits = candidate.replace(/\D/g, '');
+      if (onlyDigits.length >= 8) {
+        return 'Por seguridad de ambas partes, no se permite publicar números de teléfono en productos protegidos por Fideicomiso.';
+      }
+    }
+  }
+
+  return null;
+};
+
+const CATEGORY_HIERARCHY_SELECT = {
+  select: {
+    name: true,
+    slug: true,
+    parent: {
+      select: {
+        name: true,
+        slug: true,
+        parent: {
+          select: {
+            name: true,
+            slug: true,
+          },
+        },
+      },
+    },
+  },
+} as const;
+
 export const createQuestion = async (req: AuthRequest, res: Response) => {
   try {
     const productId = String(req.params.id || req.body.productId || '').trim();
@@ -39,9 +139,12 @@ export const createQuestion = async (req: AuthRequest, res: Response) => {
       select: {
         id: true,
         title: true,
+        currency: true,
+        category: CATEGORY_HIERARCHY_SELECT,
         store: {
           select: {
             ownerId: true,
+            isMerchantVerified: true,
             owner: {
               select: {
                 email: true,
@@ -52,11 +155,21 @@ export const createQuestion = async (req: AuthRequest, res: Response) => {
       },
     });
 
-    if (!product) {
+    if (!product || !product.store.isMerchantVerified) {
       return res.status(404).json({ error: 'Producto no encontrado.' });
     }
     if (product.store.ownerId === askerId) {
       return res.status(400).json({ error: 'No puedes preguntarte a ti mismo.' });
+    }
+
+    if (!isClassifiedProduct(product)) {
+      const blockedReason = detectExternalContactAttempt(boundedContent);
+      if (blockedReason) {
+        return res.status(400).json({
+          code: 'EXTERNAL_CONTACT_BLOCKED',
+          error: blockedReason,
+        });
+      }
     }
 
     const question = await prisma.question.create({
@@ -80,10 +193,10 @@ export const createQuestion = async (req: AuthRequest, res: Response) => {
 
       resend.emails
         .send({
-          from: 'Mission Vende <onboarding@resend.dev>',
+          from: process.env.RESEND_FROM_EMAIL || 'Mission Vende <onboarding@resend.dev>',
           to: product.store.owner.email,
-          subject: `💬 Nueva pregunta en: ${product.title.slice(0, 80)}`,
-          html: `<p>Te preguntaron sobre <strong>${safeTitle}</strong>:</p><blockquote>"${safeContent}"</blockquote>`,
+          subject: 'Nueva pregunta en: ' + product.title.slice(0, 80),
+          html: '<p>Te preguntaron sobre <strong>' + safeTitle + '</strong>:</p><blockquote>' + safeContent + '</blockquote>',
         })
         .catch(console.error);
     }
@@ -95,10 +208,8 @@ export const createQuestion = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// Alias para compatibilidad con productRoutes.ts
 export const askQuestion = createQuestion;
 
-// 2. RESPONDER PREGUNTA
 export const answerQuestion = async (req: AuthRequest, res: Response) => {
   try {
     const questionId = String(req.params.id || '').trim();
@@ -127,6 +238,8 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
         product: {
           select: {
             title: true,
+            currency: true,
+            category: CATEGORY_HIERARCHY_SELECT,
             store: {
               select: {
                 ownerId: true,
@@ -147,6 +260,16 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
       return res.status(400).json({ error: 'Esta pregunta ya fue respondida.' });
     }
 
+    if (!isClassifiedProduct(question.product)) {
+      const blockedReason = detectExternalContactAttempt(boundedAnswer);
+      if (blockedReason) {
+        return res.status(400).json({
+          code: 'EXTERNAL_CONTACT_BLOCKED',
+          error: blockedReason,
+        });
+      }
+    }
+
     const updatedQuestion = await prisma.question.update({
       where: { id: question.id },
       data: {
@@ -162,10 +285,10 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
 
       resend.emails
         .send({
-          from: 'Mission Vende <onboarding@resend.dev>',
+          from: process.env.RESEND_FROM_EMAIL || 'Mission Vende <onboarding@resend.dev>',
           to: question.asker.email,
-          subject: `✅ Te respondieron sobre: ${question.product.title.slice(0, 80)}`,
-          html: `<p>Te respondieron sobre <strong>${safeTitle}</strong>:</p><p>Respuesta: <strong>${safeAnswer}</strong></p>`,
+          subject: 'Te respondieron sobre: ' + question.product.title.slice(0, 80),
+          html: '<p>Te respondieron sobre <strong>' + safeTitle + '</strong>:</p><p>Respuesta: <strong>' + safeAnswer + '</strong></p>',
         })
         .catch(console.error);
     }
@@ -177,11 +300,11 @@ export const answerQuestion = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 3. ELIMINAR PREGUNTA
 export const deleteQuestion = async (req: AuthRequest, res: Response) => {
   try {
     const questionId = String(req.params.id || '').trim();
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
 
     const question = await prisma.question.findUnique({
       where: { id: questionId },
@@ -219,11 +342,11 @@ export const deleteQuestion = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 4. ELIMINAR RESPUESTA
 export const deleteAnswer = async (req: AuthRequest, res: Response) => {
   try {
     const questionId = String(req.params.id || '').trim();
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
 
     const question = await prisma.question.findUnique({
       where: { id: questionId },
@@ -259,11 +382,11 @@ export const deleteAnswer = async (req: AuthRequest, res: Response) => {
   }
 };
 
-// 5. MARCAR COMO LEÍDA (POR EL PREGUNTADOR)
 export const markQuestionAsRead = async (req: AuthRequest, res: Response) => {
   try {
     const questionId = String(req.params.id || '').trim();
     const userId = req.userId;
+    if (!userId) return res.status(401).json({ error: 'No autorizado.' });
 
     const question = await prisma.question.findUnique({
       where: { id: questionId },
