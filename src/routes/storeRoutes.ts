@@ -1,7 +1,7 @@
 // src/routes/storeRoutes.ts
 import { Router } from 'express';
+import { getSeoSitemapFeed } from '../controllers/seo/seoController';
 import {
-  getSeoSitemapFeed,
   getStoreLeadsSummary,
   getStores,
   getMyStores,

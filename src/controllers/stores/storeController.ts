@@ -25,51 +25,6 @@ const VALID_STORE_TYPES: StoreType[] = [
   'DIGITAL_CREATOR',
 ];
 
-// TASK 69.1: Feed liviano para sitemap.xml (exclusivamente tiendas verificadas y publicaciones activas)
-export const getSeoSitemapFeed = async (_req: Request, res: Response) => {
-  try {
-    const [stores, products] = await Promise.all([
-      prisma.store.findMany({
-        where: { isMerchantVerified: true },
-        take: 500,
-        orderBy: { updatedAt: 'desc' },
-        select: {
-          id: true,
-          name: true,
-          updatedAt: true,
-        },
-      }),
-      prisma.product.findMany({
-        where: {
-          status: 'DISPONIBLE',
-          stock: { gt: 0 },
-          store: { isMerchantVerified: true },
-        },
-        take: 2000,
-        orderBy: { updatedAt: 'desc' },
-        select: {
-          id: true,
-          updatedAt: true,
-        },
-      }),
-    ]);
-
-    res.setHeader('Cache-Control', 'public, max-age=1800, stale-while-revalidate=3600');
-    return res.status(200).json({
-      generatedAt: new Date().toISOString(),
-      stores: stores.map((s) => ({
-        id: s.id,
-        slug: slugifyStoreName(s.name) || s.id,
-        updatedAt: s.updatedAt,
-      })),
-      products,
-    });
-  } catch (error) {
-    console.error('❌ [StoreController]: Error generando feed SEO sitemap:', error);
-    return res.status(500).json({ error: 'Error interno al generar índice SEO.' });
-  }
-};
-
 // TASK 69.3: Resumen real de clics/leads de WhatsApp (LeadEvent) en 30 días (anti-IDOR)
 export const getStoreLeadsSummary = async (req: AuthRequest, res: Response) => {
   try {
